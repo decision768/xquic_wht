@@ -1,5 +1,6 @@
 #include <xquic/xqc_observer_clock.h>
 #include <xquic/netins_udp.h>
+#include "netins_udp_cli.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -22,6 +23,7 @@ typedef struct client_options_s {
     uint32_t repeat_count;
     uint32_t get_confirm_timeout_ms;
     uint16_t port;
+    uint64_t adaptive_warmup_us;
     int direction;
     int scheduler;
     int congestion_control;
@@ -48,6 +50,7 @@ usage(const char *program)
         "                          default balanced;\n"
         "                          GET uses adaptive\n"
         "  --cc NAME               default|cubic|bbr\n"
+        "  --adaptive-warmup-seconds SEC  Fixed local adaptive warmup, e.g. 0.1 or 1; GET data sender is server\n"
         "  --timeout-ms MS         Transfer timeout; nonzero also sets connect timeout\n"
         "  --repeat N              Sequential tasks on one connection (default 1); repeated GET waits for peer confirmation\n"
         "  --get-confirm-timeout-ms MS  Wait budget per repeated GET (default 15000)\n"
@@ -225,6 +228,13 @@ parse_args(int argc, char **argv, client_options_t *options)
             {
                 return -1;
             }
+        } else if (strcmp(argv[i], "--adaptive-warmup-seconds") == 0) {
+            if (need_value(argc, argv, &i, &value) != 0
+                || netins_udp_parse_seconds_us(value, &options->adaptive_warmup_us) != 0)
+            {
+                fprintf(stderr, "--adaptive-warmup-seconds requires positive decimal seconds (up to 6 decimal places)\n");
+                return -1;
+            }
         } else if (strcmp(argv[i], "--scheduler") == 0) {
             if (need_value(argc, argv, &i, &value) != 0
                 || parse_scheduler(value, &options->scheduler) != 0)
@@ -270,6 +280,10 @@ parse_args(int argc, char **argv, client_options_t *options)
     if (options->direction == NETINS_UDP_TRANSFER_GET) {
         options->scheduler = NETINS_UDP_SCHEDULER_ADAPTIVE;
     }
+    if (options->adaptive_warmup_us && options->scheduler != NETINS_UDP_SCHEDULER_ADAPTIVE) {
+        fprintf(stderr, "--adaptive-warmup-seconds requires the adaptive scheduler\n");
+        return -1;
+    }
     return 0;
 }
 
@@ -311,6 +325,8 @@ copy_option_string(char *destination, size_t capacity, const char *source)
 static int
 configure_client(netins_udp_t *client, const client_options_t *options)
 {
+    if (netins_udp_set_opt(client, NETINS_UDP_OPT_ADAPTIVE_WARMUP_US,
+            &options->adaptive_warmup_us, sizeof(options->adaptive_warmup_us)) != 0) { return -1; }
     netins_udp_logger_config_t logger = NETINS_UDP_LOGGER_CONFIG_INITIALIZER;
     netins_udp_zlog_config_t zlog = NETINS_UDP_ZLOG_CONFIG_INITIALIZER;
     netins_udp_interfaces_t interfaces = NETINS_UDP_INTERFACES_INITIALIZER;
@@ -495,7 +511,7 @@ main(int argc, char **argv)
         return EXIT_SUCCESS;
     }
     if (argc == 2 && strcmp(argv[1], "--telemetry-capabilities") == 0) {
-        puts("{\"transport_schema\":2,\"event_schema\":1,\"hol_event_accounting\":true,\"segmented_writer\":true,\"observer_revision\":2,\"clock_domain\":\"CLOCK_MONOTONIC\",\"task_checkpoint\":true,\"get_task_confirmation\":true}");
+        puts("{\"transport_schema\":2,\"event_schema\":1,\"hol_event_accounting\":true,\"segmented_writer\":true,\"observer_revision\":2,\"clock_domain\":\"CLOCK_MONOTONIC\",\"task_checkpoint\":true,\"get_task_confirmation\":true,\"adaptive_metrics_revision\":1}");
         return EXIT_SUCCESS;
     }
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
@@ -507,6 +523,10 @@ main(int argc, char **argv)
         usage(argv[0]);
         return EXIT_FAILURE;
     }
+
+    printf("adaptive_warmup mode=%s configured_us=%" PRIu64 "\n",
+        options.adaptive_warmup_us ? "fixed_duration" : "legacy_thresholds",
+        options.adaptive_warmup_us);
 
     int confirmed_get = options.direction == NETINS_UDP_TRANSFER_GET && options.repeat_count > 1;
     char attempt[sizeof(options.observer.attempt_id)] = {0};

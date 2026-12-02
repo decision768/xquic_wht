@@ -36,6 +36,28 @@ Adaptive 的实际调度结果可能随时间变化，这是算法主动适应�
 
 Adaptive 通过短暂评估建立主路径，再根据交付能力、时延、排队和丢包等综合表现动态调整主路径与辅助链路使用比例。它体现的是持续评估、适度探测和随网络变化自动调整的综合调度思路。
 
+### 1.7 启动时指定预热时间
+
+Mini API 的 server/client 支持 `--adaptive-warmup-seconds SEC`，单位为秒，允许小数，例如 `0.1` 为 100 ms、`0.5` 为 500 ms、`1` 为 1 秒。数值必须大于零，最多六位小数；省略参数沿用原有的 500 ms 最小时长、800 ms 上限和发送/交付阈值。
+
+GET 的文件发送端是 server，在 server 启动命令中设置：
+
+```bash
+./netins_udp_mini_api_server --root /root/test_xquic_server --port 18446 --scheduler adaptive --adaptive-warmup-seconds 0.5
+```
+
+POST 的文件发送端是 client，在 client 启动命令中设置：
+
+```bash
+./netins_udp_mini_api_client --post --host SERVER_IP --port 18446 --local upload.bin --remote /upload/result.bin --interface rmnet_data0 --interface usb0 --scheduler adaptive --adaptive-warmup-seconds 1
+```
+
+指定参数后使用固定预热时长，替代原有的时间上下限及发送/交付阈值退出条件；从具备多条候选路径、进入 WARMUP 阶段开始计时，到时后的第一次调度调用进入 BULK，不暂停程序或停止发送。单路径传输不触发双路径预热。预热属于连接的调度状态，不会因同连接下载下一份文件自动重新开始。
+
+server 的 adaptive-v2 共用这项预热参数。CLI 在其他调度器下指定该参数会报错，避免设置未生效。GET client 上的参数只配置本地调度器，不能远程改变 server 的预热时长。
+
+启动日志输出 `adaptive_warmup mode=... configured_us=...`；启用观测时，周期 JSONL 带 `warmup_mode`、`warmup_config_us`（未指定时为 null）和原有阈值上下限。C API 可在 connect/listen 前通过 `NETINS_UDP_OPT_ADAPTIVE_WARMUP_US` 传入 `uint64_t` 微秒值，0 表示沿用原行为。需重新编译配套库和可执行文件后使用；既有二进制不会自动获得此参数。
+
 ## 2. MinRTT：基于链路时延的优先选择策略
 
 ### 2.1 算法定位

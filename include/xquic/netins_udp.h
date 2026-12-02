@@ -137,7 +137,12 @@ typedef enum netins_udp_opt_e {
      */
     NETINS_UDP_OPT_STREAM_MODE = 13,
     NETINS_UDP_OPT_OBSERVER_V2 = 14,
-    NETINS_UDP_OPT_ADAPTIVE_ARRIVAL_V1 = 15
+    NETINS_UDP_OPT_ADAPTIVE_ARRIVAL_V1 = 15,
+    /* uint64_t microseconds. 0 preserves legacy 500--800 ms warmup;
+     * positive values select a fixed warmup duration for adaptive/adaptive-v2.
+     * Set on the sender before connect/listen (GET: server; POST: client).
+     */
+    NETINS_UDP_OPT_ADAPTIVE_WARMUP_US = 16
 } netins_udp_opt_t;
 
 /* Independent observer configuration. Existing API v1 structures are unchanged. */

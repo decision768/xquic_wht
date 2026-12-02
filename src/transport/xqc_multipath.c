@@ -15,6 +15,7 @@
 #include "src/transport/xqc_frame_parser.h"
 #include "src/transport/xqc_datagram.h"
 #include "src/transport/xqc_recv_timestamps_info.h"
+#include "src/transport/xqc_observer.h"
 
 #include "src/common/xqc_common.h"
 #include "src/common/xqc_malloc.h"
@@ -297,7 +298,9 @@ xqc_set_path_state(xqc_path_ctx_t *path, xqc_path_state_t dst_state)
         conn->active_path_count++;
     }
 
+    int old_state = path->path_state;
     path->path_state = dst_state;
+    xqc_observer_path_state(path, old_state, path->app_path_status, "transport_state_change");
 }
 
 xqc_int_t
@@ -1238,6 +1241,7 @@ xqc_set_application_path_status(xqc_path_ctx_t *path, xqc_app_path_status_t stat
         xqc_log(conn->log, XQC_LOG_DEBUG, "|path:%ui|app_path_status:%d->%d|", path->path_id, last_status, status);
         path->app_path_status_changed_count++;
         path->last_app_path_status_changed_time = xqc_monotonic_timestamp();
+        xqc_observer_path_state(path, path->path_state, last_status, is_tx ? "local_app_status_change" : "peer_app_status_change");
 
         if (status == XQC_APP_PATH_STATUS_FROZEN) {
             xqc_path_move_unack_packets_from_conn(path, conn);

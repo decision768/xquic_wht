@@ -17,10 +17,11 @@ import shlex
 import time
 from collections import defaultdict
 from pathlib import Path
+from adaptive_warmup_observability import enrich as enrich_adaptive_observations
 
 LOG = logging.getLogger("mini_api_get_post_benchmark")
 TABLES = ("path_windows", "rx_hol_streams", "rx_hol_episodes",
-          "transfer_observability_summary", "observer_health")
+          "transfer_observability_summary", "observer_health", "adaptive_events", "receiver_delivery")
 
 
 def add_arguments(parser):
@@ -318,6 +319,8 @@ class RoadtestObserver:
                         or capabilities.get("clock_domain") != "CLOCK_MONOTONIC"
                         or capabilities.get("task_checkpoint") is not True):
                     raise ValueError("需要 observer revision 2、CLOCK_MONOTONIC 和 task_checkpoint 的配套二进制")
+                if capabilities.get("adaptive_metrics_revision") != 1:
+                    raise ValueError("缺少 adaptive_metrics_revision=1，请重新编译并部署本次观测改造的双端二进制")
                 mkdir = remote.run("mkdir -p -- " + shlex.quote(self.paths[endpoint])
                                    + " && test ! -L " + shlex.quote(self.paths[endpoint])
                                    + " && cd -- " + shlex.quote(self.paths[endpoint]) + " && pwd -P", timeout_s=10)
@@ -463,6 +466,16 @@ class RoadtestObserver:
     def needs_server_state(self):
         return self.server_log_uncollected
 
+    def record_get_fct(self, attempt, metrics, transfers=None):
+        if transfers:
+            for row in transfers:
+                entry = self.manifest["attempts"].get(row.get("attempt_id"))
+                if entry is not None:
+                    entry["get_fct"] = dict(row)
+        elif attempt in self.manifest["attempts"]:
+            self.manifest["attempts"][attempt]["get_fct"] = dict(metrics)
+        self.save()
+
     def end(self, attempt, success=None, error=None, transfers=None):
         try:
             if transfers is not None:
@@ -585,7 +598,9 @@ class RoadtestObserver:
         elif success is not False and (not summary.get("hol_valid") or not summary.get("window_valid")):
             reasons.append("HoL 或发送窗口未通过完整性验收")
         return {"status": "INVALID" if reasons else "OK", "errors": list(dict.fromkeys(reasons)),
-                "metrics_valid": bool(summary.get("observation_valid")) and not reasons}
+                "metrics_valid": bool(summary.get("observation_valid")) and not reasons,
+                "adaptive_observation_complete": summary.get("adaptive_observation_complete"),
+                "adaptive_observation_missing": summary.get("adaptive_observation_missing", [])}
 
     def collect(self, final=False, checkpoints_only=False):
         """Copy and verify sealed segments; return local paths touched by this pass.
@@ -1330,7 +1345,11 @@ def _summarize(root, manifest, paths):
         elif not row.get("attempt_id") and connection_attempt.get(key):
             timeline = connection_attempt[key]
             candidates = [tag for stamp, tag in timeline if stamp <= row.get("actual_mono_us", 0)]
+            row["raw_attempt_id"] = row.get("attempt_id")
             row["attempt_id"] = candidates[-1] if candidates else timeline[0][1]
+            row["attempt_binding_basis"] = "connection_stream_bind_timeline" if candidates else "before_first_bind_same_connection"
+            if not row.get("direction"):
+                row["direction"] = manifest.get("attempts", {}).get(row["attempt_id"], {}).get("direction")
     writers = defaultdict(list)
     for row in records:
         writers[row["writer_prefix"]].append(row)
@@ -1655,7 +1674,7 @@ def _summarize(root, manifest, paths):
         summary["integrity_errors"] = list(dict.fromkeys(integrity_errors))
         summary["integrity_valid"] = not integrity_errors
         tables["transfer_observability_summary"].append(summary)
-    return tables
+    return enrich_adaptive_observations(tables, records, manifest)
 
 
 def export(root, artifacts=False):

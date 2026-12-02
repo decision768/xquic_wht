@@ -11,7 +11,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#define QUEUE_CAP 512U
+#define QUEUE_CAP 1024U /* 1022 ordinary records; two slots reserved for control. */
 #define RECORD_CAP 32768U
 #define SEGMENT_BYTES (4U * 1024U * 1024U)
 #define FLUSH_BYTES (256U * 1024U)

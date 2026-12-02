@@ -17,6 +17,7 @@ ssize_t xqc_send_burst(xqc_connection_t *, xqc_path_ctx_t *, struct iovec *, int
 xqc_int_t xqc_check_acked_or_dropped_pkt(xqc_connection_t *, xqc_packet_out_t *, xqc_send_type_t);
 void xqc_convert_pkt_0rtt_2_1rtt(xqc_connection_t *, xqc_packet_out_t *);
 #include "src/common/xqc_algorithm.h"
+void *xqc_id_hash_find(xqc_id_hash_table_t *,uint64_t);
 #include "arrival_transport_slices.c"
 
 static uint64_t clock_now=1000000, connection_sequence;
@@ -60,6 +61,8 @@ static int log_sink(void *data,int family,const char *line)
 }
 xqc_stream_t *xqc_find_stream_by_id(xqc_stream_id_t id,xqc_id_hash_table_t *hash)
 {(void)hash;for(unsigned i=0;i<3;i++)if(streams[i].stream_id==id)return &streams[i];return NULL;}
+void *xqc_id_hash_find(xqc_id_hash_table_t *hash,uint64_t id)
+{return xqc_find_stream_by_id(id,hash);}
 xqc_connection_t *xqc_engine_conns_hash_find(xqc_engine_t *e,const xqc_cid_t *cid,char type)
 {(void)e;(void)cid;(void)type;return &conn;}
 xqc_path_ctx_t *xqc_conn_find_path_by_path_id(xqc_connection_t *c,uint64_t id)
@@ -69,6 +72,28 @@ uint64_t xqc_send_ctl_get_est_bw(xqc_send_ctl_t *ctl){(void)ctl;return 100000;}
 uint64_t xqc_send_ctl_get_pacing_rate(xqc_send_ctl_t *ctl){(void)ctl;return 1000000;}
 int xqc_send_ctl_can_send(xqc_send_ctl_t *ctl,xqc_packet_out_t *p,uint32_t z)
 {return ctl->ctl_bytes_in_flight+z+p->po_used_size<=test_window;}
+static unsigned observed_starts, observed_ends, observed_primary;
+void xqc_observer_scheduler_snapshot(xqc_connection_t *c,const char *kind,const char *reason)
+{
+    (void)reason;
+    if (!c->observer) return;
+    char json[4096],path[2][6144];
+    assert(xqc_adaptive_observer_json(c,json,sizeof(json)));
+    for(unsigned i=0;i<2;i++)if(paths[i].path_send_ctl)
+        assert(xqc_adaptive_observer_path_json(c,paths[i].path_id,path[i],sizeof(path[i])));
+    const char *logpath=getenv("XQC_WARMUP_TEST_LOG");
+    if(logpath) {
+        FILE *file=fopen(logpath,"ab");assert(file);
+        fprintf(file,"{\"sample_kind\":\"%s\",%s,\"paths\":[{\"path_id\":%"PRIu64"%s},{\"path_id\":%"PRIu64"%s}]}\n",
+            kind,json,paths[0].path_id,path[0],paths[1].path_id,path[1]);
+        fclose(file);
+    }
+    observed_starts+=!strcmp(kind,"warmup_start");
+    observed_ends+=!strcmp(kind,"warmup_end");
+    observed_primary+=!strcmp(kind,"primary_select");
+}
+void xqc_observer_event(xqc_connection_t *c,const char *kind,const char *body)
+{(void)c;(void)kind;assert(body && *body);}
 void xqc_observer_role(xqc_connection_t *c,int valid,uint64_t p,uint64_t s,double share,int phase)
 {(void)c;(void)valid;(void)p;(void)s;(void)share;(void)phase;}
 void xqc_scheduler_diag_init(xqc_sched_diag_t *d,const char *name,const xqc_scheduler_params_t *p)
@@ -137,10 +162,12 @@ static void setup(unsigned mode,int old)
     xqc_arrival_config_init(&engine.arrival_config);engine.arrival_config.mode=mode;engine.eng_type=XQC_ENGINE_SERVER;
     conn.engine=&engine;conn.conn_create_time=++connection_sequence;conn.pkt_out_size=1000;conn.conn_send_queue=&queue;queue.sndq_conn=&conn;
     xqc_init_list_head(&conn.conn_paths_list);xqc_init_list_head(&conn.conn_timer_manager.gp_timer_list);
+    xqc_init_list_head(&conn.conn_all_streams);
     xqc_init_list_head(&queue.sndq_send_packets);xqc_init_list_head(&queue.sndq_send_packets_high_pri);
     xqc_init_list_head(&queue.sndq_free_packets);
     for(unsigned j=0;j<XQC_PNS_N;j++)xqc_init_list_head(&queue.sndq_unacked_packets[j]);
     xqc_init_list_head(&queue.sndq_lost_packets);xqc_init_list_head(&queue.sndq_pto_probe_packets);
+    xqc_init_list_head(&queue.sndq_buff_1rtt_packets);
     cb=old?xqc_adaptive_scheduler_cb:xqc_adaptive_v2_scheduler_cb;conn.scheduler_callback=&cb;conn.scheduler=&adaptive;conn.observer=&observer;
     cb.xqc_scheduler_init(&adaptive,NULL,&conn.conn_settings.scheduler_params);
     xqc_arrival_conn_init(&conn);if(conn.arrival){conn.arrival->sink=log_sink;config_event(conn.arrival);}
@@ -426,5 +453,68 @@ int main(void)
     for(unsigned i=0;i<700;i++)assert(many[i].po_flag&XQC_POF_IN_PATH_BUF_LIST);
     assert(!conn.arrival->waiting && !conn.arrival->scan_hits && !xqc_conn_next_wakeup_time(&conn));
     puts("PASS T01/T13: enforce without a qualifying wait preserves the original unthrottled send loop");teardown();free(many);
+    setup(XQC_ARRIVAL_OFF,1);packet(&p,0);
+    adaptive.phase=XQC_ADAPTIVE_PHASE_WAIT_PATHS;adaptive.primary_valid=0;adaptive.warmup_config_us=100000;
+    observed_starts=observed_ends=observed_primary=0;
+    ctls[0].observer_feedback.rtt_samples=7;ctls[0].observer_feedback.rate_samples=9;
+    cb.xqc_scheduler_get_path(&adaptive,&conn,&p,1,0,&blocked);
+    assert(observed_starts==1 && !observed_ends && adaptive.phase==XQC_ADAPTIVE_PHASE_WARMUP);
+    assert(!ctls[0].diag.enabled);
+    uint64_t sample_rtt=12345;
+    xqc_send_ctl_update_rtt(&ctls[0],&sample_rtt,0);
+    ctls[0].sampler.interval=1000;ctls[0].sampler.delivery_rate=100000;ctls[0].sampler.is_app_limited=1;
+    xqc_send_ctl_diag_record_sample(&ctls[0],XQC_RATE_SAMPLE_ACK_NOTHING);
+    xqc_send_ctl_diag_record_sample(&ctls[0],XQC_RATE_SAMPLE_VALID);
+    assert(ctls[0].observer_feedback.rate_samples==10 && ctls[0].observer_feedback.rtt_samples==8);
+    char observation[6144];double cap_before=adaptive.states[0].capacity_ema;
+    for(unsigned i=0;i<100;i++)assert(xqc_adaptive_observer_path_json(&conn,paths[0].path_id,observation,sizeof(observation)));
+    assert(ctls[0].observer_feedback.rate_samples==10 && adaptive.states[0].capacity_ema==cap_before);
+    assert(strstr(observation,"\"warmup_rtt_samples\":1") && strstr(observation,"\"warmup_rate_samples\":1"));
+    clock_now+=99999;cb.xqc_scheduler_get_path(&adaptive,&conn,&p,1,0,&blocked);
+    assert(adaptive.phase==XQC_ADAPTIVE_PHASE_WARMUP && !observed_ends);
+    clock_now++;cb.xqc_scheduler_get_path(&adaptive,&conn,&p,1,0,&blocked);
+    assert(adaptive.phase==XQC_ADAPTIVE_PHASE_BULK && observed_ends==1 && observed_primary==1);
+    xqc_send_ctl_diag_record_sample(&ctls[0],XQC_RATE_SAMPLE_VALID);
+    assert(xqc_adaptive_observer_path_json(&conn,paths[0].path_id,observation,sizeof(observation)));
+    assert(strstr(observation,"\"warmup_rate_samples\":1"));
+    puts("PASS observations: 100ms boundary snapshots, real feedback deltas with diagnostics off, frozen counts and pure reads");
+    teardown();
+    setup(XQC_ARRIVAL_OFF,1);
+    xqc_observer_stream_t body_state={0};body_state.bound=1;body_state.direction=1;
+    body_state.counted=1;body_state.counted_b=100;body_state.state.b=100;
+    streams[0].observer=&body_state;streams[0].stream_conn=&conn;
+    strcpy(observer.endpoint,"board");strcpy(observer.direction,"get");
+    observer.sum_b=100;observer.pending_streams=1;
+    xqc_observer_body(&engine,&conn.scid_set.user_scid,streams[0].stream_id,10);
+    clock_now+=10;body_state.state.b=250;observer_aggregate(&conn,&body_state,clock_now);
+    clock_now+=10;xqc_observer_body(&engine,&conn.scid_set.user_scid,streams[0].stream_id,10);
+    clock_now+=10;body_state.state.b=500;observer_aggregate(&conn,&body_state,clock_now);
+    assert(observer.body_bytes==20 && observer.last_body_us-observer.first_body_us==20);
+    assert(observer.body_hol_at_last_us==20 && observer.body_peak_at_last_bytes==250 && observer.sum_b_peak==500);
+    streams[0].observer=NULL;
+    puts("PASS observations: unique body accumulator and event-exact body-period HoL/peak exclude the post-body tail");teardown();
+    setup(XQC_ARRIVAL_OFF,1);packet(&p,0);
+    p.po_stream_frames[0].ps_length=900;p.po_enc_size=1234;
+    xqc_observer_on_packet_sent(&ctls[0],&p);
+    assert(ctls[0].observer_stream_sent_bytes==900);
+    p.po_origin=&second;xqc_observer_on_packet_sent(&ctls[0],&p);
+    p.po_flag|=XQC_POF_REINJECTED_REPLICA;xqc_observer_on_packet_sent(&ctls[0],&p);
+    assert(ctls[0].observer_stream_sent_bytes==2700 && ctls[0].observer_stream_retrans_bytes==900 && ctls[0].observer_stream_reinject_bytes==900);
+    p.po_stream_frames[0].ps_is_reset=1;xqc_observer_on_packet_sent(&ctls[0],&p);
+    assert(ctls[0].observer_stream_sent_bytes==2700);
+    puts("PASS observations: actual STREAM payload excludes packet headers and separates retransmission/reinjection");teardown();
+    setup(XQC_ARRIVAL_OFF,1);packet(&p,0);
+    char path_metrics[4096];
+    assert(observer_path_metrics(&conn,&paths[0],path_metrics,sizeof(path_metrics)));
+    assert(strstr(path_metrics,"\"blocked_cwnd_ref\":true"));
+    ctls[0].ctl_bytes_in_flight=0;ctls[0].ctl_pacing.pacing_on=1;ctls[0].ctl_pacing.bytes_budget=0;
+    assert(observer_path_metrics(&conn,&paths[0],path_metrics,sizeof(path_metrics)));
+    assert(strstr(path_metrics,"\"blocked_pacing_ref\":true") && ctls[0].ctl_pacing.bytes_budget==0);
+    conn.conn_flag|=XQC_CONN_FLAG_DATA_BLOCKED;paths[0].path_state=XQC_PATH_STATE_VALIDATING;
+    assert(observer_path_metrics(&conn,&paths[0],path_metrics,sizeof(path_metrics)));
+    assert(strstr(path_metrics,"\"blocked_flow_control\":true") && strstr(path_metrics,"\"blocked_path_unavailable\":true"));
+    assert(strstr(path_metrics,"\"blocked_no_pending_packets\":true"));
+    assert(!observer_path_metrics(&conn,&paths[0],path_metrics,8));
+    puts("PASS observations: bounded readonly window/pacing/flow/no-data/unavailable snapshots");teardown();
     return 0;
 }

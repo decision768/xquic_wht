@@ -865,6 +865,7 @@ xqc_mini_cli_init_args(xqc_mini_cli_args_t *args)
     strncpy(args->quic_cfg.mp_sched, "balanced", sizeof(args->quic_cfg.mp_sched));
     args->quic_cfg.mp_diag = 1;
     args->quic_cfg.mp_diag_interval_ms = 250;
+    args->quic_cfg.adaptive_warmup_us = 0;
     args->quic_cfg.cc = CC_TYPE_BBR;
 
     /* init environmen args */
@@ -1078,6 +1079,7 @@ xqc_mini_cli_init_conn_settings(xqc_conn_settings_t *settings, xqc_mini_cli_args
     settings->scheduler_params.mp_diag_enabled = args->quic_cfg.mp_diag;
     settings->scheduler_params.mp_diag_interval_ms =
         args->quic_cfg.mp_diag_interval_ms;
+    settings->scheduler_params.adaptive_warmup_us = args->quic_cfg.adaptive_warmup_us;
     settings->reinj_ctl_callback = xqc_deadline_reinj_ctl_cb;
     settings->adaptive_ack_frequency = 1;
     // settings->ack_frequency = 1;      

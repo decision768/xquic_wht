@@ -13,6 +13,7 @@
 #include "src/transport/xqc_timer.h"
 #include "src/transport/xqc_multipath.h"
 #include <math.h>
+#include "src/transport/xqc_observer_metrics.h"
 
 #define XQC_kPacketThreshold                3
 #define XQC_kTimeThresholdShift             3
@@ -139,6 +140,10 @@ typedef struct xqc_send_ctl_s {
     unsigned                    ctl_prior_bytes_in_flight;
 
     uint64_t                    ctl_bytes_send;
+    xqc_observer_feedback_t     observer_feedback;
+    uint64_t                    observer_stream_sent_bytes;
+    uint64_t                    observer_stream_retrans_bytes, observer_stream_reinject_bytes;
+    uint64_t                    observer_cwnd_block_checks, observer_pacing_block_checks;
     uint64_t                    ctl_bytes_recv;
 
     /* Actual encoded bytes sent as reinjected replicas or retransmissions. */

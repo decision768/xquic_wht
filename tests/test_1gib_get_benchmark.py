@@ -23,7 +23,7 @@ def load(name, path):
     return module
 
 
-entry = load("mixed_size_get_benchmark_tests", ROOT / "test_wht/压测_1GB_GET_FCT.py")
+entry = load("mixed_size_get_benchmark_tests", ROOT / "test_wht/压测_500MB_GET_FCT.py")
 core = entry.engine
 
 

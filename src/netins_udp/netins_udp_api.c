@@ -433,6 +433,13 @@ netins_udp_set_opt(netins_udp_t *handle, int option,
     }
 
     switch (option) {
+    case NETINS_UDP_OPT_ADAPTIVE_WARMUP_US:
+        if (value == NULL || value_len != sizeof(uint64_t)) {
+            return netins_udp_set_error(handle, EINVAL,
+                "adaptive warmup option requires a uint64_t microsecond value");
+        }
+        memcpy(&handle->backend_config.adaptive_warmup_us, value, sizeof(uint64_t));
+        break;
     case NETINS_UDP_OPT_ADAPTIVE_ARRIVAL_V1: {
         const xqc_arrival_config_t *arrival = value;
         if (!arrival || value_len != sizeof(*arrival) || xqc_arrival_config_validate(arrival)) {

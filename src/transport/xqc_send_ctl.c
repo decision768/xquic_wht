@@ -22,6 +22,8 @@
 #include "src/transport/xqc_utils.h"
 #include "src/transport/xqc_datagram.h"
 #include "src/transport/xqc_reinjection.h"
+#include "src/transport/xqc_observer.h"
+#include <xquic/xqc_observer_clock.h>
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -95,6 +97,16 @@ static void
 xqc_send_ctl_diag_record_sample(xqc_send_ctl_t *send_ctl,
     xqc_sample_type_t sample_type)
 {
+    if (send_ctl->ctl_conn->observer && sample_type == XQC_RATE_SAMPLE_VALID
+        && send_ctl->sampler.interval > 0 && send_ctl->sampler.delivery_rate > 0)
+    {
+        xqc_observer_feedback_t *f = &send_ctl->observer_feedback;
+        f->rate_samples++;
+        f->app_samples += send_ctl->sampler.is_app_limited != 0;
+        f->non_app_samples += send_ctl->sampler.is_app_limited == 0;
+        f->last_rate_us = xqc_observer_clock_us();
+        if (!f->last_rate_us) { send_ctl->ctl_conn->observer->invalid = 1; }
+    }
     if (!send_ctl->diag.enabled) {
         return;
     }
@@ -712,6 +724,7 @@ xqc_send_packet_cwnd_allows(xqc_send_ctl_t *send_ctl,
             if (send_ctl->diag.enabled) {
                 send_ctl->diag.send_cwnd_block_count++;
             }
+            if (conn->observer) { send_ctl->observer_cwnd_block_checks++; }
             return XQC_FALSE;
         }
     }
@@ -743,6 +756,7 @@ xqc_send_packet_pacer_allows(xqc_send_ctl_t *send_ctl,
                 if (send_ctl->diag.enabled) {
                     send_ctl->diag.pacing_block_count++;
                 }
+                if (conn->observer) { send_ctl->observer_pacing_block_checks++; }
                 return XQC_FALSE;
             }
         }
@@ -965,6 +979,7 @@ xqc_send_ctl_on_packet_sent(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc_
     }
 
     send_ctl->ctl_bytes_send += packet_out->po_enc_size;
+    xqc_observer_on_packet_sent(send_ctl, packet_out);
     if (packet_out->po_flag & XQC_POF_REINJECTED_REPLICA) {
         send_ctl->ctl_reinjected_bytes_send += packet_out->po_enc_size;
     }
@@ -1488,6 +1503,11 @@ void
 xqc_send_ctl_update_rtt(xqc_send_ctl_t *send_ctl, xqc_usec_t *latest_rtt, xqc_usec_t ack_delay)
 {
     xqc_connection_t *conn = send_ctl->ctl_conn;
+    if (conn->observer && *latest_rtt > 0) {
+        send_ctl->observer_feedback.rtt_samples++;
+        send_ctl->observer_feedback.last_rtt_us = xqc_observer_clock_us();
+        if (!send_ctl->observer_feedback.last_rtt_us) { conn->observer->invalid = 1; }
+    }
 
     xqc_log(send_ctl->ctl_conn->log, XQC_LOG_DEBUG,
             "|before update rtt|conn:%p|srtt:%ui|rttvar:%ui|minrtt:%ui|latest_rtt:%ui|ack_delay:%ui|",

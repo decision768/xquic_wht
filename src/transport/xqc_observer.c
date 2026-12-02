@@ -12,6 +12,7 @@
 #include <stdarg.h>
 #include <netdb.h>
 #include <string.h>
+#include "src/congestion_control/xqc_bbr_common.h"
 #include "src/common/xqc_id_hash.h"
 #include "src/transport/scheduler/xqc_scheduler_blest.h"
 #include "src/transport/scheduler/xqc_scheduler_ecf.h"
@@ -22,6 +23,20 @@ static xqc_connection_t *
 observer_conn(xqc_engine_t *engine, const xqc_cid_t *cid)
 {
     return engine && cid ? xqc_engine_conns_hash_find(engine, cid, 's') : NULL;
+}
+
+void
+xqc_observer_on_packet_sent(xqc_send_ctl_t *ctl, const xqc_packet_out_t *packet)
+{
+    if (!ctl->ctl_conn->observer) { return; }
+    uint64_t payload = 0;
+    for (unsigned f = 0; f < XQC_MAX_STREAM_FRAME_IN_PO; ++f) {
+        const xqc_po_stream_frame_t *frame = &packet->po_stream_frames[f];
+        if (frame->ps_is_used && !frame->ps_is_reset) { payload += frame->ps_length; }
+    }
+    ctl->observer_stream_sent_bytes += payload;
+    if (packet->po_flag & XQC_POF_REINJECTED_REPLICA) { ctl->observer_stream_reinject_bytes += payload; }
+    else if (packet->po_origin != NULL) { ctl->observer_stream_retrans_bytes += payload; }
 }
 
 static xqc_stream_t *
@@ -61,7 +76,7 @@ observer_emit(xqc_connection_t *conn, int event, const char *kind, const char *b
     if (!realtime) { o->invalid = 1; }
     uint64_t seq = event ? ++o->event_seq : ++o->seq;
     int n = snprintf(record, sizeof(o->record),
-        "{\"observer_revision\":2,\"clock_domain\":\"CLOCK_MONOTONIC\",\"schema_version\":%d,\"schema_family\":\"%s\",\"sample_kind\":\"%s\","
+        "{\"observer_revision\":2,\"adaptive_metrics_revision\":1,\"clock_domain\":\"CLOCK_MONOTONIC\",\"schema_version\":%d,\"schema_family\":\"%s\",\"sample_kind\":\"%s\","
         "\"sample_seq\":%"PRIu64",\"actual_mono_us\":%"PRIu64",\"realtime_us\":%"PRIu64","
         "\"conn_uid\":\"%s\",\"attempt_id\":\"%s\",\"transfer_id\":\"%s\","
         "\"endpoint\":\"%s\",\"direction\":\"%s\",\"phase\":\"task\","
@@ -123,6 +138,9 @@ observer_aggregate(xqc_connection_t *conn, xqc_observer_stream_t *v, uint64_t no
     if (now < o->aggregate_last_us) { o->invalid = 1; return; }
     uint64_t dt = now - o->aggregate_last_us;
     if (o->pending_streams) { o->any_hol_us = xqc_observer_add(o->any_hol_us, dt, &o->invalid); }
+    if (o->first_body_us && o->pending_streams) {
+        o->body_hol_running_us = xqc_observer_add(o->body_hol_running_us, dt, &o->invalid);
+    }
     if (dt && o->sum_b > UINT64_MAX / dt) { o->invalid = 1; o->sum_b_byte_us = UINT64_MAX; }
     else { o->sum_b_byte_us = xqc_observer_add(o->sum_b_byte_us, o->sum_b * dt, &o->invalid); }
     o->aggregate_last_us = now;
@@ -142,6 +160,7 @@ observer_aggregate(xqc_connection_t *conn, xqc_observer_stream_t *v, uint64_t no
         if (v->counted_b) { o->pending_streams++; }
     }
     if (o->sum_b > o->sum_b_peak) { o->sum_b_peak = o->sum_b; }
+    if (o->first_body_us && o->sum_b > o->body_peak_running_bytes) { o->body_peak_running_bytes = o->sum_b; }
 }
 
 static void
@@ -365,6 +384,9 @@ xqc_observer_bind(xqc_engine_t *engine, const xqc_cid_t *cid, uint64_t id,
     if (task_start) {
         o->task_complete = 0;
         o->first_request_id = UINT64_MAX;
+        o->body_bytes = o->first_body_us = o->last_body_us = 0;
+        o->body_hol_running_us = o->body_peak_running_bytes = 0;
+        o->body_hol_at_last_us = o->body_peak_at_last_bytes = 0;
     }
     if (index == 0) { o->first_request_id = id; }
     snprintf(o->attempt, sizeof(o->attempt), "%s", attempt);
@@ -401,6 +423,19 @@ xqc_observer_body(xqc_engine_t *engine, const xqc_cid_t *cid, uint64_t id, uint6
     if (!v->first_body_us) { v->first_body_us = now; }
     v->last_body_us = now;
     v->body_bytes = xqc_observer_add(v->body_bytes, bytes, &v->state.invalid);
+    xqc_observer_t *o = conn->observer;
+    observer_aggregate(conn, NULL, now);
+    int first = !o->first_body_us;
+    if (first) { o->first_body_us = now; o->body_peak_running_bytes = o->sum_b; }
+    o->last_body_us = now;
+    o->body_bytes = xqc_observer_add(o->body_bytes, bytes, &o->invalid);
+    o->body_hol_at_last_us = o->body_hol_running_us;
+    o->body_peak_at_last_bytes = o->body_peak_running_bytes;
+    if (first) {
+        char detail[192];
+        snprintf(detail, sizeof(detail), "\"body_first_us\":%"PRIu64",\"body_received_bytes\":%"PRIu64, now, o->body_bytes);
+        xqc_observer_event(conn, "body_start", detail);
+    }
 }
 
 static void
@@ -459,6 +494,61 @@ observer_inflight_packets(xqc_connection_t *conn, uint64_t id, char *out, size_t
     snprintf(out, cap, "%"PRIu64, count);
 }
 
+static int
+observer_path_metrics(xqc_connection_t *conn, xqc_path_ctx_t *path, char *out, size_t cap)
+{
+    const xqc_send_ctl_t *ctl = path->path_send_ctl;
+    const xqc_observer_feedback_t *f = &ctl->observer_feedback;
+    char mode[24] = "null", full[8] = "null", rtt[32] = "null", rate[32] = "null";
+    xqc_bbr_info_interface_t *info = ctl->ctl_cong_callback->xqc_cong_ctl_info_cb;
+    if (info && info->mode && info->full_bw_reached) {
+        snprintf(mode, sizeof(mode), "%u", info->mode(ctl->ctl_cong));
+        snprintf(full, sizeof(full), "%s", info->full_bw_reached(ctl->ctl_cong) ? "true" : "false");
+    }
+    if (f->last_rtt_us) { snprintf(rtt, sizeof(rtt), "%"PRIu64, f->last_rtt_us); }
+    if (f->last_rate_us) { snprintf(rate, sizeof(rate), "%"PRIu64, f->last_rate_us); }
+    uint64_t raw = ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(ctl->ctl_cong);
+    uint64_t eff = xqc_send_ctl_calc_effective_cwnd(raw, conn->conn_settings.so_sndbuf > 0 ? (uint64_t)conn->conn_settings.so_sndbuf : 0);
+    uint64_t occupied = (uint64_t)ctl->ctl_bytes_in_flight + path->path_schedule_bytes;
+    int window = eff < occupied || eff - occupied < 1200;
+    int unavailable = path->path_state != XQC_PATH_STATE_ACTIVE || path->app_path_status == XQC_APP_PATH_STATUS_FROZEN;
+    int pacing = ctl->ctl_pacing.pacing_on && (ctl->ctl_pacing.bytes_budget < 1200
+        || xqc_timer_is_set((xqc_timer_manager_t *)&ctl->path_timer_manager, XQC_TIMER_PACING));
+    int flow = (conn->conn_flag & XQC_CONN_FLAG_DATA_BLOCKED) != 0;
+    xqc_list_head_t *pos;
+    xqc_list_for_each(pos, &conn->conn_all_streams) {
+        const xqc_stream_t *stream = xqc_list_entry(pos, xqc_stream_t, all_stream_list);
+        if (stream->observer && stream->observer->bound && !stream->observer->state.ended
+            && (stream->stream_flag & XQC_STREAM_FLAG_DATA_BLOCKED)) { flow = 1; }
+    }
+    xqc_send_queue_t *q = conn->conn_send_queue;
+    int pending = path->path_schedule_bytes || (q && (!xqc_list_empty(&q->sndq_send_packets)
+        || !xqc_list_empty(&q->sndq_send_packets_high_pri) || !xqc_list_empty(&q->sndq_lost_packets)
+        || !xqc_list_empty(&q->sndq_pto_probe_packets) || !xqc_list_empty(&q->sndq_buff_1rtt_packets)));
+    int n = snprintf(out, cap,
+        ",\"bbr_mode\":%s,\"bbr_full_bandwidth\":%s,\"bbr_state_reason\":%s,"
+        "\"rtt_samples\":%"PRIu64",\"delivery_rate_samples\":%"PRIu64","
+        "\"app_limited_samples\":%"PRIu64",\"non_app_limited_samples\":%"PRIu64","
+        "\"last_rtt_sample_us\":%s,\"last_rate_sample_us\":%s,"
+        "\"sample_counter_scope\":\"connection_while_observer_attached\","
+        "\"stream_data_sent_bytes\":%"PRIu64",\"stream_data_retrans_bytes\":%"PRIu64",\"stream_data_reinject_bytes\":%"PRIu64","
+        "\"stream_data_basis\":\"STREAM_payload_including_H3_framing_and_repeats\","
+        "\"retrans_reinject_overlap\":false,\"sent_includes_repeats\":true,"
+        "\"cwnd_block_checks\":%"PRIu64",\"pacing_block_checks\":%"PRIu64","
+        "\"snapshot_can_send_ref\":%s,\"blocked_cwnd_ref\":%s,\"blocked_pacing_ref\":%s,"
+        "\"blocked_flow_control\":%s,\"blocked_no_pending_packets\":%s,\"blocked_path_unavailable\":%s,"
+        "\"sendability_basis\":\"1200B_reference_stored_budget_and_connection_shared_queues_flow_flags\","
+        "\"pacing_budget_bytes\":%u,\"pacing_rate_Bps\":%"PRIu64,
+        mode, full, !strcmp(mode, "null") ? "\"congestion_controller_has_no_BBR_info\"" : "null",
+        f->rtt_samples, f->rate_samples, f->app_samples, f->non_app_samples, rtt, rate,
+        ctl->observer_stream_sent_bytes, ctl->observer_stream_retrans_bytes, ctl->observer_stream_reinject_bytes,
+        ctl->observer_cwnd_block_checks, ctl->observer_pacing_block_checks,
+        !window && !unavailable && !pacing && !flow && pending ? "true" : "false",
+        window ? "true" : "false", pacing ? "true" : "false", flow ? "true" : "false", !pending ? "true" : "false",
+        unavailable ? "true" : "false", ctl->ctl_pacing.bytes_budget, xqc_send_ctl_get_pacing_rate(path->path_send_ctl));
+    return n >= 0 && (size_t)n < cap;
+}
+
 static size_t
 observer_paths(xqc_connection_t *conn, char *out, size_t cap)
 {
@@ -503,8 +593,11 @@ observer_paths(xqc_connection_t *conn, char *out, size_t cap)
         } else { o->invalid = 1; }
         char packet_count[32];
         observer_inflight_packets(conn, p->path_id, packet_count, sizeof(packet_count));
-        char selected[2048] = {0};
-        xqc_adaptive_observer_path_json(conn, p->path_id, selected, sizeof(selected));
+        char selected[6144] = {0}, metrics[4096] = {0};
+        if (!observer_path_metrics(conn, p, metrics, sizeof(metrics))) { o->invalid = 1; }
+        if (!xqc_adaptive_observer_path_json(conn, p->path_id, selected, sizeof(selected))) {
+            snprintf(selected, sizeof(selected), ",\"score\":null,\"score_missing_reason\":\"no_adaptive_path_state\"");
+        }
         int n = snprintf(out + used, cap - used,
             "%s{\"path_id\":%"PRIu64",\"mapping_generation\":%"PRIu64",\"path_index\":%u,"
             "\"interface_name\":\"%s\",\"inflight_packets\":%s,\"inflight_packets_reason\":%s,"
@@ -514,13 +607,13 @@ observer_paths(xqc_connection_t *conn, char *out, size_t cap)
             "\"occupied_bytes\":%"PRIu64",\"headroom_bytes\":%"PRIu64",\"srtt_us\":%"PRIu64","
             "\"wire_sent_bytes\":%"PRIu64",\"stream_packet_sent_bytes\":%"PRIu64","
             "\"retrans_sent_bytes\":%"PRIu64",\"reinject_sent_bytes\":%"PRIu64","
-            "\"delivered_quic_bytes\":%"PRIu64",\"reference_packet_bytes\":1200,\"cwnd_eligible_ref\":%s%s}",
+            "\"delivered_quic_bytes\":%"PRIu64",\"reference_packet_bytes\":1200,\"cwnd_eligible_ref\":%s%s%s}",
             index ? "," : "", p->path_id, generation, index, interface_name, packet_count,
             !strcmp(packet_count, "null") ? "\"scan_limit\"" : "null", local, peer, p->path_state, p->app_path_status,
             raw, eff, i, z, occupied, eff > occupied ? eff - occupied : 0,
             (uint64_t)ctl->ctl_srtt, ctl->ctl_bytes_send, ctl->ctl_app_bytes_send,
             ctl->ctl_retrans_bytes_send, ctl->ctl_reinjected_bytes_send, ctl->ctl_delivered,
-            eff >= occupied && eff - occupied >= 1200 ? "true" : "false", selected);
+            eff >= occupied && eff - occupied >= 1200 ? "true" : "false", selected, metrics);
         if (n < 0 || (size_t)n >= cap - used) { conn->observer->invalid = 1; break; }
         used += (size_t)n; ++index;
     }
@@ -534,6 +627,7 @@ xqc_observer_sample(xqc_engine_t *engine, const xqc_cid_t *cid, const char *kind
     xqc_connection_t *conn = observer_conn(engine, cid);
     if (!conn || !conn->observer) { return; }
     char *paths = conn->observer->paths_record, *scheduler = conn->observer->scheduler_record;
+    if (!strcmp(kind, "end")) { xqc_adaptive_observer_task_end(conn); }
     char *body = conn->observer->body_record;
     paths[0] = scheduler[0] = body[0] = 0;
     observer_paths(conn, paths, sizeof(conn->observer->paths_record));
@@ -582,12 +676,57 @@ xqc_observer_sample(xqc_engine_t *engine, const xqc_cid_t *cid, const char *kind
         conn->observer->aggregate_prebind_unobserved ? "true" : "false",
         conn->observer->unbound_observed ? "true" : "false",
         conn->observer->unbound_observed || conn->observer->invalid || conn->observer->aggregate_prebind_unobserved ? "false" : "true");
+    length = strlen(body);
+    char first_body[32] = "null", last_body[32] = "null", body_hol[32] = "null", body_peak[32] = "null";
+    xqc_observer_t *o = conn->observer;
+    if (o->first_body_us) {
+        snprintf(first_body, sizeof(first_body), "%"PRIu64, o->first_body_us);
+        snprintf(last_body, sizeof(last_body), "%"PRIu64, o->last_body_us);
+        snprintf(body_hol, sizeof(body_hol), "%"PRIu64, o->body_hol_at_last_us);
+        snprintf(body_peak, sizeof(body_peak), "%"PRIu64, o->body_peak_at_last_bytes);
+    }
+    snprintf(body + length, sizeof(o->body_record) - length,
+        ",\"body_received_bytes\":%"PRIu64",\"body_first_us\":%s,\"body_last_us\":%s,"
+        "\"body_period_hol_union_us\":%s,\"body_period_sum_B_peak_bytes\":%s,"
+        "\"body_bytes_basis\":\"unique_application_body_excluding_H3_framing\","
+        "\"connection_flow_block_checks\":%"PRIu64",\"stream_flow_block_checks\":%"PRIu64","
+        "\"headroom_basis\":\"max(0,effective_cwnd_bytes-inflight_bytes-scheduled_bytes)\",\"peer_path_id_namespace\":\"%s\"",
+        o->body_bytes, first_body, last_body, body_hol, body_peak, o->flow_block_checks, o->stream_flow_block_checks,
+        conn->enable_multipath && conn->conn_settings.multipath_version == XQC_MULTIPATH_10 ? "quic_multipath_10_shared" : "not_verified_shared");
     observer_emit(conn, 0, kind, body);
     xqc_list_head_t *pos;
     xqc_list_for_each(pos, &conn->conn_all_streams) {
         xqc_stream_t *stream = xqc_list_entry(pos, xqc_stream_t, all_stream_list);
         if (stream->observer && !stream->observer->state.ended) { observer_stream_record(stream, "stream_snapshot"); }
     }
+}
+
+void
+xqc_observer_scheduler_snapshot(xqc_connection_t *conn, const char *kind, const char *reason)
+{
+    if (!conn || !conn->observer || conn->observer->task_complete) { return; }
+    xqc_observer_t *o = conn->observer;
+    observer_paths(conn, o->paths_record, sizeof(o->paths_record));
+    if (!xqc_adaptive_observer_json(conn, o->scheduler_record, sizeof(o->scheduler_record))) {
+        o->invalid = 1;
+        return;
+    }
+    int n = snprintf(o->body_record, sizeof(o->body_record),
+        "\"reason\":\"%s\",\"paths\":[%s],%s", reason, o->paths_record, o->scheduler_record);
+    if (n < 0 || (size_t)n >= sizeof(o->body_record)) { o->invalid = 1; o->dropped++; return; }
+    xqc_observer_event(conn, kind, o->body_record);
+}
+
+void
+xqc_observer_path_state(xqc_path_ctx_t *path, int old_state, int old_status, const char *reason)
+{
+    xqc_connection_t *conn = path ? path->parent_conn : NULL;
+    if (!conn || !conn->observer) { return; }
+    char body[384];
+    snprintf(body, sizeof(body), "\"path_id\":%"PRIu64",\"old_path_state\":%d,\"path_state\":%d,"
+        "\"old_app_status\":%d,\"app_status\":%d,\"adaptive_phase_code\":%d,\"reason\":\"%s\"",
+        path->path_id, old_state, path->path_state, old_status, path->app_path_status, conn->observer->phase, reason);
+    xqc_observer_event(conn, "path_state_change", body);
 }
 
 void
@@ -601,7 +740,13 @@ xqc_observer_role(xqc_connection_t *conn, int valid, uint64_t primary,
         int role_changed = !o->role_initialized || o->role_valid != valid
             || o->primary_id != primary || o->secondary_id != secondary;
         if (role_changed) { o->role_epoch++; }
-        char primary_text[32] = "null", secondary_text[32] = "null", old_text[32] = "null";
+        char primary_text[32] = "null", secondary_text[32] = "null", old_text[32] = "null", old_secondary[32] = "null";
+        char old_target[32] = "null", old_phase[16] = "null";
+        if (o->role_initialized) {
+            snprintf(old_target, sizeof(old_target), "%.6f", o->target_pct);
+            snprintf(old_phase, sizeof(old_phase), "%d", o->phase);
+        }
+        if (o->role_valid && o->secondary_id != UINT64_MAX) { snprintf(old_secondary, sizeof(old_secondary), "%"PRIu64, o->secondary_id); }
         if (valid) { snprintf(primary_text, sizeof(primary_text), "%"PRIu64, primary); }
         if (valid && secondary != UINT64_MAX) { snprintf(secondary_text, sizeof(secondary_text), "%"PRIu64, secondary); }
         if (o->role_valid) { snprintf(old_text, sizeof(old_text), "%"PRIu64, o->primary_id); }
@@ -616,12 +761,15 @@ xqc_observer_role(xqc_connection_t *conn, int valid, uint64_t primary,
             "\"scheduler_name\":\"%s\",\"role_epoch\":%"PRIu64",\"primary_valid\":%s,\"old_primary_path_id\":%s,"
             "\"primary_path_id\":%s,\"secondary_path_id\":%s,"
             "\"target_secondary_pct\":%.6f,\"adaptive_phase_code\":%d,"
-            "\"reason\":\"scheduler_state_change\",\"paths\":[%s]",
+            "\"old_target_secondary_pct\":%s,\"old_secondary_path_id\":%s,\"old_adaptive_phase_code\":%s,"
+            "\"reason\":\"%s\",\"paths\":[%s]",
             scheduler_name, o->role_epoch, valid ? "true" : "false", old_text, primary_text,
-            secondary_text, target, phase, paths);
+            secondary_text, target, phase, old_target, old_secondary, old_phase,
+            o->control_reason ? o->control_reason : "scheduler_state_change", paths);
         xqc_observer_event(conn, role_changed ? "role_change" : "control_update", body);
         o->role_initialized = 1; o->role_valid = valid; o->primary_id = primary;
         o->secondary_id = secondary; o->target_pct = target; o->phase = phase;
+        o->control_reason = NULL;
     }
 }
 

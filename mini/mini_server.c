@@ -267,6 +267,7 @@ xqc_mini_svr_init_args(xqc_mini_svr_args_t *args)
     strncpy(args->quic_cfg.mp_sched, "adaptive", 32);
     args->quic_cfg.mp_diag = 1;
     args->quic_cfg.mp_diag_interval_ms = 250;
+    args->quic_cfg.adaptive_warmup_us = 0;
     strncpy(args->quic_cfg.ciphers, XQC_TLS_CIPHERS, CIPHER_SUIT_LEN - 1);
     strncpy(args->quic_cfg.groups, XQC_TLS_GROUPS, TLS_GROUPS_LEN - 1);
 
@@ -667,6 +668,7 @@ xqc_mini_svr_init_conn_settings(xqc_engine_t *engine, xqc_mini_svr_args_t *args)
             .pto_cnt_thr = SERVER_PATH_QUALITY_PTO_THRESHOLD,
             .mp_diag_enabled = args->quic_cfg.mp_diag,
             .mp_diag_interval_ms = args->quic_cfg.mp_diag_interval_ms,
+            .adaptive_warmup_us = args->quic_cfg.adaptive_warmup_us,
         },
         .standby_path_probe_timeout = 1000,
         .adaptive_ack_frequency = 1,

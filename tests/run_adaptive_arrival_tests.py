@@ -51,14 +51,16 @@ def main():
     selections = {
         "src/transport/scheduler/xqc_scheduler_common.c": [
             "xqc_scheduler_classify_cwnd_block", "xqc_scheduler_get_cwnd", "xqc_scheduler_evaluate_path"],
-        "src/transport/xqc_send_ctl.c": ["xqc_send_ctl_calc_effective_cwnd", "xqc_get_pn_ctl", "xqc_send_ctl_decrease_inflight"],
+        "src/transport/xqc_send_ctl.c": ["xqc_send_ctl_calc_effective_cwnd", "xqc_get_pn_ctl", "xqc_send_ctl_decrease_inflight",
+            "xqc_send_ctl_diag_record_sample", "xqc_send_ctl_latest_rtt_tracking", "xqc_send_ctl_update_rtt"],
+        "src/transport/xqc_observer.c": ["observer_now", "observer_conn", "observer_stream", "observer_aggregate", "xqc_observer_body", "xqc_observer_on_packet_sent", "observer_path_metrics"],
         "demo/netins_udp_mini_api_server.c": ["parse_scheduler"],
         "src/netins_udp/netins_udp_api.c": ["netins_udp_scheduler_name"],
         "src/transport/xqc_packet_out.c": ["xqc_packet_out_create", "xqc_packet_out_copy",
                                           "xqc_packet_out_get", "xqc_packet_out_destroy"],
         "src/transport/xqc_send_queue.c": ["xqc_send_queue_remove_free", "xqc_send_queue_move_to_high_pri"],
         "src/transport/xqc_multipath.c": ["xqc_path_send_buffer_append", "xqc_path_send_buffer_remove", "xqc_path_recent_loss_rate"],
-        "src/transport/xqc_conn.c": ["xqc_conn_schedule_packets", "xqc_conn_next_wakeup_time", "xqc_conn_log_sent_packet",
+        "src/transport/xqc_conn.c": ["xqc_conn_is_handshake_confirmed", "xqc_conn_schedule_packets", "xqc_conn_next_wakeup_time", "xqc_conn_log_sent_packet",
                                     "xqc_on_packets_send_burst", "xqc_path_send_burst_packets",
                                     "xqc_send_packet_with_pn"],
         "src/transport/xqc_timer.c": ["xqc_timer_register_gp_timer", "xqc_timer_unregister_gp_timer",
@@ -88,6 +90,9 @@ def main():
                 events = out / "deterministic_events.jsonl"
                 events.write_text("", encoding="utf-8")
                 env["XQC_ARRIVAL_TEST_LOG"] = str(events)
+                observation_events = out / "warmup_observation_events.jsonl"
+                observation_events.write_text("", encoding="utf-8")
+                env["XQC_WARMUP_TEST_LOG"] = str(observation_events)
             run = subprocess.run([str(exe)], cwd=ROOT, text=True, capture_output=True, env=env)
             if kind == "runtime" and run.returncode == 0:
                 for line in events.read_text(encoding="utf-8").splitlines():
@@ -95,6 +100,11 @@ def main():
                     assert record["schema_version"] == 1
                     assert record["family"] == "adaptive_arrival_events"
                 print("PASS T28: emitted event JSON parses with the declared schema")
+                observations = [json.loads(line) for line in observation_events.read_text(encoding="utf-8").splitlines()]
+                boundaries = [row for row in observations if row["sample_kind"] == "warmup_end"]
+                assert boundaries and all(len(row["paths"]) == 2 for row in boundaries)
+                assert any(row["warmup_duration_us"] == 100000 for row in boundaries)
+                print("PASS observations: production scheduler JSON parses and retains both paths at 100ms")
             print(run.stdout + run.stderr, end="")
         result = {"kind": kind, "command": command, "build_exit": built.returncode,
                   "test_exit": run.returncode if run else None, "output": run.stdout + run.stderr if run else built.stderr,

@@ -64,6 +64,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 # Runtime dependencies belong beside this entry point on the actual control machine.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from new_roadtest_observability_fct import add_arguments as add_observer_arguments, create_observer, observe, recover_pending_cleanup
+import adaptive_warmup_observability as warmup_observability
 
 try:
     import paramiko
@@ -1213,6 +1214,8 @@ def build_client_command(
         ]
     )
     observer_args = observe(args, "client_arguments", attempt_token) or []
+    if direction == "post":
+        argv.extend(warmup_observability.arguments(args, scheduler))
     if direction == "get":
         argv.extend(["--repeat", str(args.get_repeat)])
         if args.get_repeat > 1:
@@ -1926,6 +1929,7 @@ def parse_gx_args(argv: Optional[Sequence[str]] = None, *, get_only=False,
     scheduler_group.add_argument("--scheduler", default=None)
     scheduler_group.add_argument("--schedulers", type=validate_schedulers, default=None)
     arrival_benchmark.add_arguments(parser)
+    warmup_observability.add_arguments(parser)
     parser.add_argument("--execution-mode", choices=("round-robin", "sequential"),
                         default=DEFAULT_EXECUTION_MODE,
                         help="多个聚合算法按轮执行，相邻聚合共用中间的单链路基线")
@@ -2231,6 +2235,7 @@ def start_server_quiet(
         f"--serve-timeout-ms {int(args.serve_timeout_ms)} "
         f"--max-connections {int(max_connections)} "
         f"--scheduler {q(scheduler)} "
+        + " ".join(q(item) for item in warmup_observability.arguments(args, scheduler)) + " "
         + arrival_benchmark.server_arguments(args, scheduler, state_dir)
         + (observe(args, "server_arguments") or "")
         + f"> {q(startup_file)} 2> {q(startup_error_file)} < /dev/null & "
@@ -3468,6 +3473,7 @@ def write_experiment_plan(root: Path, session: str, args, plan: Sequence[TestCas
         "verify_sha256": args.verify_sha256, "dry_run": args.dry_run,
         "scheduler_scope": "sender algorithm; GET server / POST client; receiver scheduler=adaptive",
         "adaptive_arrival": arrival_benchmark.configuration(args),
+        "adaptive_warmup": warmup_observability.configuration(args),
         "get_repeat_per_connection": args.get_repeat,
         "get_fct_case_statistic": "mean_of_complete_connection",
         "get_rate_case_statistic": "arithmetic_mean_of_per_file_fct_throughput",
@@ -3748,6 +3754,7 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
             last_end = ""
             get_count = args.get_repeat if direction == "get" else 1
             case_info = case_metadata(case, session)
+            case_info.update(warmup_observability.configuration(args, case.scheduler))
             position_suffix = f"-{case.baseline_position}" if case.baseline_position else ""
 
             for attempt in range(1, args.retries + 2):
@@ -3756,6 +3763,7 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                     f"{direction}_i{round_index:03d}_a{attempt:02d}_{time.time_ns()}"
                 )
                 observe(args, "begin", run_tag, {**case_info,
+                    "attempt_number": attempt,
                     "expected_bytes": get_expected_size if direction == "get" else post_expected_size,
                     "expected_sha256": get_expected_sha if direction == "get" else post_expected_sha,
                     "interfaces": MODE_INTERFACES[mode], "verify_sha256": args.verify_sha256},
@@ -4073,6 +4081,8 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                         transfer["get_fct_us"], transfer["get_fct_mbps"], transfer["get_fct_status"],
                         transfer["confirmation_status"], transfer["confirmation_wait_us"],
                     )
+                if direction == "get":
+                    observe(args, "record_get_fct", run_tag, get_metrics, get_transfers if get_count > 1 else None)
                 observation_result = observe(
                     args, "end", run_tag, success, error, get_transfers if get_count > 1 else None
                 )

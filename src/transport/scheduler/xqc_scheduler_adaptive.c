@@ -66,6 +66,13 @@ typedef struct {
     double      delivery_rate_ema;
     double      capacity_ema;
     double      score;
+    uint64_t    score_bw_Bps, score_srtt_us, score_min_srtt_us, score_updated_us;
+    double      score_queue_ratio, score_loss_pct;
+    int         score_rtt_measured;
+    uint64_t    delivery_ema_samples;
+    uint64_t    warmup_delivery_ema_base, warmup_delivery_ema_final;
+    xqc_observer_feedback_t warmup_feedback_base, warmup_feedback_final;
+    int         warmup_feedback_valid, warmup_feedback_frozen;
     uint64_t    blocked_count;
     xqc_bool_t  diag_base_valid;
     uint64_t    diag_sent_base;
@@ -117,6 +124,9 @@ typedef struct {
     xqc_adaptive_phase_t         phase;
     xqc_usec_t                   phase_start_us;
     xqc_usec_t                   warmup_elapsed_us;
+    uint64_t                     warmup_config_us;
+    uint64_t                     warmup_observed_start_us, warmup_observed_end_us;
+    const char                  *warmup_exit_reason;
     xqc_usec_t                   window_start_us;
     xqc_usec_t                   adjust_start_us;
     uint64_t                     primary_path_id;
@@ -195,6 +205,7 @@ xqc_adaptive_scheduler_init(void *scheduler, xqc_log_t *log,
     }
 
     memset(adaptive, 0, sizeof(*adaptive));
+    adaptive->warmup_config_us = params ? params->adaptive_warmup_us : 0;
     adaptive->phase = XQC_ADAPTIVE_PHASE_WAIT_PATHS;
     adaptive->primary_path_id = UINT64_MAX;
     adaptive->challenger_path_id = UINT64_MAX;
@@ -491,6 +502,9 @@ xqc_adaptive_refresh_candidate(xqc_adaptive_candidate_t *candidate,
         }
         state->last_delivered = ctl->ctl_delivered;
         state->last_delivered_time = delivered_time;
+        if (ctl->ctl_conn->observer) {
+            state->delivery_ema_samples++;
+        }
     }
 
     if (state->delivery_rate_ema > 0 && est_bw > 0) {
@@ -532,6 +546,16 @@ xqc_adaptive_refresh_candidate(xqc_adaptive_candidate_t *candidate,
                          / (100.0 + 4.0 * loss_rate);
     }
     state->score = candidate->score;
+    if (ctl->ctl_conn->observer) {
+        state->score_bw_Bps = est_bw;
+        state->score_srtt_us = candidate->srtt;
+        state->score_min_srtt_us = state->min_srtt;
+        state->score_queue_ratio = candidate->queue_ratio;
+        state->score_loss_pct = loss_rate;
+        state->score_updated_us = xqc_observer_clock_us();
+        state->score_rtt_measured = ctl->ctl_first_rtt_sample_time != 0;
+        if (!state->score_updated_us) { ctl->ctl_conn->observer->invalid = 1; }
+    }
     candidate->warmup_sent = xqc_adaptive_delta_u64(candidate->sent_total,
                                                      state->warmup_sent_base);
     candidate->window_sent = xqc_adaptive_delta_u64(candidate->sent_total,
@@ -791,6 +815,12 @@ xqc_adaptive_select_primary(xqc_adaptive_scheduler_t *adaptive,
            secondary ? secondary->score : 0.0);
     xqc_adaptive_diag_print_primary_paths(adaptive, candidates, count, now,
         reason);
+    if (conn->observer) {
+        adaptive->observer_secondary_id = secondary ? secondary->path_id : UINT64_MAX;
+        conn->observer->control_reason = reason;
+        xqc_observer_scheduler_snapshot(conn,
+            adaptive->primary_select_count == 1 ? "primary_select" : "primary_change", reason);
+    }
 }
 
 static void
@@ -801,6 +831,10 @@ xqc_adaptive_start_warmup(xqc_adaptive_scheduler_t *adaptive,
     adaptive->phase = XQC_ADAPTIVE_PHASE_WARMUP;
     adaptive->phase_start_us = now;
     adaptive->warmup_elapsed_us = 0;
+    adaptive->warmup_observed_start_us = conn->observer ? xqc_observer_clock_us() : 0;
+    if (conn->observer && !adaptive->warmup_observed_start_us) { conn->observer->invalid = 1; }
+    adaptive->warmup_observed_end_us = 0;
+    adaptive->warmup_exit_reason = NULL;
     xqc_adaptive_diag_reset(adaptive, candidates, count, now);
     for (size_t i = 0; i < count; i++) {
         candidates[i].state->warmup_sent_base = candidates[i].sent_total;
@@ -808,15 +842,30 @@ xqc_adaptive_start_warmup(xqc_adaptive_scheduler_t *adaptive,
         candidates[i].state->warmup_delivered_final = 0;
         candidates[i].state->init_delivered = candidates[i].delivered_total;
         candidates[i].warmup_sent = 0;
+        candidates[i].state->warmup_feedback_base = candidates[i].ctl->observer_feedback;
+        candidates[i].state->warmup_feedback_valid = conn->observer != NULL;
+        candidates[i].state->warmup_feedback_frozen = 0;
+        candidates[i].state->warmup_delivery_ema_base = candidates[i].state->delivery_ema_samples;
     }
-    printf("[diag_adaptive] conn=%p event=warmup_start paths=%zu bytes_per_path=%u\n",
-           (void *)conn, count, (unsigned)XQC_ADAPTIVE_WARMUP_BYTES_PER_PATH);
+    printf("[diag_adaptive] conn=%p event=warmup_start paths=%zu bytes_per_path=%u"
+           " warmup_mode=%s warmup_config_us=%" PRIu64 "\n",
+           (void *)conn, count, (unsigned)XQC_ADAPTIVE_WARMUP_BYTES_PER_PATH,
+           adaptive->warmup_config_us ? "fixed_duration" : "legacy_thresholds",
+           adaptive->warmup_config_us);
+    xqc_observer_scheduler_snapshot(conn, "warmup_start", "multiple_paths_available");
 }
 
 static xqc_bool_t
-xqc_adaptive_warmup_complete(xqc_adaptive_candidate_t *candidates,
+xqc_adaptive_warmup_complete(const xqc_adaptive_scheduler_t *adaptive,
+    xqc_adaptive_candidate_t *candidates,
     size_t count, xqc_usec_t elapsed)
 {
+    /* Explicit duration replaces both legacy time bounds and byte thresholds.
+     * Transition on the first scheduling call at/after the requested duration.
+     */
+    if (adaptive->warmup_config_us) {
+        return elapsed >= adaptive->warmup_config_us;
+    }
     xqc_bool_t all_sent = XQC_TRUE;
     xqc_bool_t all_delivered = XQC_TRUE;
 
@@ -1016,8 +1065,9 @@ xqc_adaptive_adjust(xqc_adaptive_scheduler_t *adaptive,
     adaptive->max_probe_pct = xqc_max(adaptive->max_probe_pct,
                                       adaptive->probe_pct);
 
-    /* Periodic adjustment state remains in memory; transfer hot paths do not print it. */
-    (void)adjust_reason;
+    if (conn->observer && adaptive->probe_pct != old_probe) {
+        conn->observer->control_reason = adjust_reason;
+    }
 
     adaptive->adjust_start_us = now;
     for (size_t i = 0; i < count; i++) {
@@ -1315,15 +1365,23 @@ xqc_adaptive_get_path_core(void *scheduler, xqc_connection_t *conn,
     xqc_adaptive_candidate_t *selected = NULL;
     if (adaptive->phase == XQC_ADAPTIVE_PHASE_WARMUP) {
         xqc_usec_t elapsed = now - adaptive->phase_start_us;
-        if (xqc_adaptive_warmup_complete(candidates, count, elapsed)) {
+        if (xqc_adaptive_warmup_complete(adaptive, candidates, count, elapsed)) {
             adaptive->warmup_elapsed_us = elapsed;
+            adaptive->warmup_observed_end_us = conn->observer ? xqc_observer_clock_us() : 0;
+            if (conn->observer && !adaptive->warmup_observed_end_us) { conn->observer->invalid = 1; }
+            adaptive->warmup_exit_reason = adaptive->warmup_config_us ? "configured_duration_reached"
+                : elapsed >= XQC_ADAPTIVE_WARMUP_MAX_US ? "maximum_duration_reached" : "feedback_thresholds_met";
             for (size_t i = 0; i < count; i++) {
                 candidates[i].state->warmup_sent_final =
                     candidates[i].warmup_sent;
                 candidates[i].state->warmup_delivered_final =
                     xqc_adaptive_delta_u64(candidates[i].delivered_total,
                         candidates[i].state->init_delivered);
+                candidates[i].state->warmup_feedback_final = candidates[i].ctl->observer_feedback;
+                candidates[i].state->warmup_feedback_frozen = 1;
+                candidates[i].state->warmup_delivery_ema_final = candidates[i].state->delivery_ema_samples;
             }
+            xqc_observer_scheduler_snapshot(conn, "warmup_end", adaptive->warmup_exit_reason);
             xqc_adaptive_select_primary(adaptive, conn, candidates, count,
                                         now, "warmup_complete");
             adaptive->phase = XQC_ADAPTIVE_PHASE_BULK;
@@ -1433,6 +1491,14 @@ xqc_adaptive_scheduler_conn_close_diag(void *scheduler,
         return;
     }
     adaptive->diag_emitted = XQC_TRUE;
+    if (conn->observer && adaptive->phase == XQC_ADAPTIVE_PHASE_WARMUP
+        && adaptive->warmup_observed_start_us && !adaptive->warmup_observed_end_us)
+    {
+        adaptive->warmup_observed_end_us = xqc_observer_clock_us();
+        if (!adaptive->warmup_observed_end_us) { conn->observer->invalid = 1; }
+        adaptive->warmup_exit_reason = "connection_closed_before_completion";
+        xqc_observer_scheduler_snapshot(conn, "warmup_end", adaptive->warmup_exit_reason);
+    }
 
     if (adaptive->sched_diag.enabled || adaptive->observer_enabled) {
         printf("[diag_adaptive_probe] both_sendable=%" PRIu64
@@ -1670,6 +1736,31 @@ const xqc_scheduler_callback_t xqc_adaptive_scheduler_cb = {
     .xqc_scheduler_conn_close_diag  = xqc_adaptive_scheduler_conn_close_diag,
 };
 
+/* Finalize observation only. The scheduler phase and all decisions are untouched. */
+void
+xqc_adaptive_observer_task_end(xqc_connection_t *conn)
+{
+    if (!conn || !conn->observer || !conn->scheduler || !conn->scheduler_callback
+        || (conn->scheduler_callback->xqc_scheduler_get_path != xqc_adaptive_scheduler_cb.xqc_scheduler_get_path
+            && conn->scheduler_callback->xqc_scheduler_get_path != xqc_adaptive_v2_scheduler_cb.xqc_scheduler_get_path)) { return; }
+    xqc_adaptive_scheduler_t *a = conn->scheduler;
+    if (a->phase != XQC_ADAPTIVE_PHASE_WARMUP || !a->warmup_observed_start_us || a->warmup_observed_end_us) { return; }
+    a->warmup_observed_end_us = xqc_observer_clock_us();
+    if (!a->warmup_observed_end_us) { conn->observer->invalid = 1; }
+    a->warmup_exit_reason = "task_ended_before_warmup_complete";
+    for (unsigned i = 0; i < XQC_MAX_PATHS_COUNT; ++i) {
+        xqc_adaptive_path_state_t *s = &a->states[i];
+        xqc_path_ctx_t *p = s->in_use ? xqc_conn_find_path_by_path_id(conn, s->path_id) : NULL;
+        if (!p || !p->path_send_ctl || !s->warmup_feedback_valid) { continue; }
+        s->warmup_feedback_final = p->path_send_ctl->observer_feedback;
+        s->warmup_feedback_frozen = 1;
+        s->warmup_delivery_ema_final = s->delivery_ema_samples;
+        s->warmup_sent_final = xqc_adaptive_delta_u64(p->path_send_ctl->ctl_bytes_send, s->warmup_sent_base);
+        s->warmup_delivered_final = xqc_adaptive_delta_u64(p->path_send_ctl->ctl_delivered, s->init_delivered);
+    }
+    xqc_observer_scheduler_snapshot(conn, "warmup_end", a->warmup_exit_reason);
+}
+
 /* Pure diagnostic export; does not refresh candidates, rates or EMA. */
 int
 xqc_adaptive_observer_json(xqc_connection_t *conn, char *out, size_t cap)
@@ -1678,13 +1769,28 @@ xqc_adaptive_observer_json(xqc_connection_t *conn, char *out, size_t cap)
     const xqc_adaptive_scheduler_t *a = conn->scheduler;
     const char *names[] = {"none", "warmup", "primary", "probe", "cwnd_fallback",
         "reinject_fallback", "best_fallback", "single", "original"};
-    char primary[32] = "null", secondary[32] = "null";
+    char primary[32] = "null", secondary[32] = "null", warmup[32] = "null";
+    char started[32] = "null", ended[32] = "null", duration[32] = "null", exit_reason[96] = "null";
+    if (a->warmup_observed_start_us) { snprintf(started, sizeof(started), "%"PRIu64, a->warmup_observed_start_us); }
+    if (a->warmup_observed_end_us) { snprintf(ended, sizeof(ended), "%"PRIu64, a->warmup_observed_end_us); }
+    if (a->warmup_observed_start_us && a->warmup_observed_end_us >= a->warmup_observed_start_us) {
+        snprintf(duration, sizeof(duration), "%"PRIu64, a->warmup_observed_end_us - a->warmup_observed_start_us);
+    }
+    if (a->warmup_exit_reason) { snprintf(exit_reason, sizeof(exit_reason), "\"%s\"", a->warmup_exit_reason); }
+    if (a->warmup_config_us) { snprintf(warmup, sizeof(warmup), "%"PRIu64, a->warmup_config_us); }
     if (a->primary_valid) { snprintf(primary, sizeof(primary), "%"PRIu64, a->primary_path_id); }
     if (a->primary_valid && a->observer_secondary_id != UINT64_MAX) {
         snprintf(secondary, sizeof(secondary), "%"PRIu64, a->observer_secondary_id);
     }
     int n = snprintf(out, cap,
         "\"scheduler_name\":\"%s\",\"adaptive_phase\":\"%s\","
+        "\"warmup_mode\":\"%s\",\"warmup_config_us\":%s,"
+        "\"warmup_legacy_min_us\":500000,\"warmup_legacy_max_us\":800000,"
+        "\"warmup_start_us\":%s,\"warmup_end_us\":%s,\"warmup_duration_us\":%s,\"warmup_exit_reason\":%s,\"warmup_completed\":%s,"
+        "\"score_rate_unit\":\"B/s\",\"delivery_ema_alpha\":0.25,\"capacity_ema_alpha\":0.2,"
+        "\"delivery_ema_window\":\"new_delivered_increment_since_previous_scheduler_refresh\","
+        "\"capacity_ema_window\":\"each_scheduler_refresh\",\"loss_proxy_scale\":\"100_times_lost_over_sent_not_clamped\","
+        "\"loss_proxy_window\":\"max_current_previous_buckets_rotated_at_5_srtt\","
         "\"primary_valid\":%s,\"primary_path_id\":%s,\"secondary_path_id\":%s,"
         "\"target_secondary_pct\":%.6f,\"role_epoch\":%"PRIu64","
         "\"both_sendable\":%"PRIu64",\"primary_only\":%"PRIu64","
@@ -1694,7 +1800,8 @@ xqc_adaptive_observer_json(xqc_connection_t *conn, char *out, size_t cap)
         "\"fallback_real_inflight_bytes\":%"PRIu64",\"fallback_scheduled_reservation_bytes\":%"PRIu64","
         "\"reinject_selected_bytes\":%"PRIu64,
         conn->scheduler_callback->xqc_scheduler_get_path == xqc_adaptive_v2_scheduler_cb.xqc_scheduler_get_path ? "adaptive-v2" : "adaptive",
-        xqc_adaptive_phase_name(a->phase), a->primary_valid ? "true" : "false", primary, secondary,
+        xqc_adaptive_phase_name(a->phase), a->warmup_config_us ? "fixed_duration" : "legacy_thresholds",
+        warmup, started, ended, duration, exit_reason, a->warmup_elapsed_us ? "true" : "false", a->primary_valid ? "true" : "false", primary, secondary,
         a->probe_pct, conn->observer ? conn->observer->role_epoch : 0,
         a->both_sendable, a->primary_only, a->secondary_only, a->neither_sendable,
         a->observer_no_sendable_calls, a->fallback_real_inflight, a->fallback_scheduled_reservation,
@@ -1737,5 +1844,50 @@ xqc_adaptive_observer_path_json(xqc_connection_t *conn, uint64_t id, char *out, 
         if (n < 0 || (size_t)n >= cap - used) { return 0; }
         used += (size_t)n;
     }
-    return 1;
+    int n;
+    if (state->score_updated_us) {
+        n = snprintf(out + used, cap - used,
+        ",\"score\":%.17g,\"score_est_bw_Bps\":%"PRIu64",\"delivery_ema_Bps\":%.17g,"
+        "\"capacity_ema_Bps\":%.17g,\"score_srtt_us\":%"PRIu64",\"score_min_srtt_us\":%"PRIu64","
+        "\"score_queue_ratio\":%.17g,\"score_loss_proxy_pct\":%.17g,\"score_updated_us\":%"PRIu64",\"score_srtt_source\":\"%s\"",
+        state->score, state->score_bw_Bps, state->delivery_rate_ema, state->capacity_ema,
+        state->score_srtt_us, state->score_min_srtt_us, state->score_queue_ratio,
+        state->score_loss_pct, state->score_updated_us, state->score_rtt_measured ? "measured_srtt" : "initial_or_safe_fallback");
+    } else {
+        n = snprintf(out + used, cap - used,
+            ",\"score\":null,\"score_est_bw_Bps\":null,\"delivery_ema_Bps\":null,\"capacity_ema_Bps\":null,"
+            "\"score_srtt_us\":null,\"score_min_srtt_us\":null,\"score_queue_ratio\":null,\"score_loss_proxy_pct\":null,"
+            "\"score_updated_us\":null,\"score_missing_reason\":\"not_observed_or_clock_failed\"");
+    }
+    if (n < 0 || (size_t)n >= cap - used) { return 0; }
+    used += (size_t)n;
+    xqc_path_ctx_t *path = xqc_conn_find_path_by_path_id(conn, id);
+    if (!state->warmup_feedback_valid || !path || !path->path_send_ctl) {
+        n = snprintf(out + used, cap - used,
+            ",\"warmup_feedback_valid\":false,\"warmup_feedback_reason\":\"no_warmup_baseline\","
+            "\"warmup_rtt_samples\":null,\"warmup_rate_samples\":null,\"warmup_sent_bytes\":null,\"warmup_delivered_bytes\":null");
+    } else {
+        const xqc_send_ctl_t *ctl = path->path_send_ctl;
+        const xqc_observer_feedback_t *f = state->warmup_feedback_frozen
+            ? &state->warmup_feedback_final : &ctl->observer_feedback;
+        const xqc_observer_feedback_t *b = &state->warmup_feedback_base;
+        char last_rtt[32] = "null", last_rate[32] = "null";
+        if (f->rtt_samples > b->rtt_samples && f->last_rtt_us) { snprintf(last_rtt, sizeof(last_rtt), "%"PRIu64, f->last_rtt_us); }
+        if (f->rate_samples > b->rate_samples && f->last_rate_us) { snprintf(last_rate, sizeof(last_rate), "%"PRIu64, f->last_rate_us); }
+        n = snprintf(out + used, cap - used,
+            ",\"warmup_feedback_valid\":true,\"warmup_feedback_reason\":null,"
+            "\"warmup_sent_bytes\":%"PRIu64",\"warmup_delivered_bytes\":%"PRIu64","
+            "\"warmup_rtt_samples\":%"PRIu64",\"warmup_rate_samples\":%"PRIu64","
+            "\"warmup_app_limited_samples\":%"PRIu64",\"warmup_non_app_limited_samples\":%"PRIu64","
+            "\"warmup_last_rtt_sample_us\":%s,\"warmup_last_rate_sample_us\":%s,"
+            "\"warmup_delivery_ema_samples\":%"PRIu64","
+            "\"warmup_sample_counter_scope\":\"delta_from_warmup_start_frozen_at_end\"",
+            state->warmup_feedback_frozen ? state->warmup_sent_final : xqc_adaptive_delta_u64(ctl->ctl_bytes_send, state->warmup_sent_base),
+            state->warmup_feedback_frozen ? state->warmup_delivered_final : xqc_adaptive_delta_u64(ctl->ctl_delivered, state->init_delivered),
+            xqc_adaptive_delta_u64(f->rtt_samples, b->rtt_samples), xqc_adaptive_delta_u64(f->rate_samples, b->rate_samples),
+            xqc_adaptive_delta_u64(f->app_samples, b->app_samples), xqc_adaptive_delta_u64(f->non_app_samples, b->non_app_samples),
+            last_rtt, last_rate, xqc_adaptive_delta_u64(state->warmup_feedback_frozen
+                ? state->warmup_delivery_ema_final : state->delivery_ema_samples, state->warmup_delivery_ema_base));
+    }
+    return n >= 0 && (size_t)n < cap - used;
 }

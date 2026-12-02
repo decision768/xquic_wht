@@ -32,12 +32,22 @@ struct xqc_observer_s {
     int task_complete;
     int invalid, role_valid, role_initialized, phase;
     double target_pct;
+    const char *control_reason;
+    uint64_t body_bytes, first_body_us, last_body_us;
+    uint64_t body_hol_running_us, body_peak_running_bytes;
+    uint64_t body_hol_at_last_us, body_peak_at_last_bytes;
+    uint64_t flow_block_checks, stream_flow_block_checks;
 };
 void xqc_observer_stream_update(xqc_stream_t *, uint64_t, uint64_t);
 void xqc_observer_stream_end(xqc_stream_t *, const char *);
 void xqc_observer_destroy(xqc_connection_t *);
 void xqc_observer_event(xqc_connection_t *, const char *, const char *);
 void xqc_observer_role(xqc_connection_t *, int, uint64_t, uint64_t, double, int);
+void xqc_observer_scheduler_snapshot(xqc_connection_t *, const char *, const char *);
+void xqc_observer_path_state(xqc_path_ctx_t *, int, int, const char *);
+void xqc_adaptive_observer_task_end(xqc_connection_t *);
+struct xqc_packet_out_s;
+void xqc_observer_on_packet_sent(xqc_send_ctl_t *, const struct xqc_packet_out_s *);
 /* Scheduler export must be a pure read, never a get_path call. */
 int xqc_adaptive_observer_path_json(xqc_connection_t *, uint64_t, char *, size_t);
 int xqc_adaptive_observer_json(xqc_connection_t *, char *, size_t);

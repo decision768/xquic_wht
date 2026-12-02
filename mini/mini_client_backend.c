@@ -117,6 +117,7 @@ mini_backend_client_apply_config(xqc_mini_cli_args_t *args,
         args->disable_0rtt_storage = 1;
     }
     args->observer_config = config->observer;
+    args->quic_cfg.adaptive_warmup_us = config->adaptive_warmup_us;
     args->stream_api_enabled = config->stream_mode != 0;
     if (config->has_zlog) {
         args->env_cfg.use_zlog = config->zlog_enabled;

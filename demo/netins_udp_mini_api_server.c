@@ -1,5 +1,6 @@
 #include <xquic/xqc_observer_clock.h>
 #include <xquic/netins_udp.h>
+#include "netins_udp_cli.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -20,6 +21,7 @@ typedef struct server_options_s {
     uint32_t serve_timeout_ms;
     uint32_t max_connections;
     uint16_t port;
+    uint64_t adaptive_warmup_us;
     netins_udp_observer_config_t observer;
     xqc_arrival_config_t arrival;
     int log_level;
@@ -45,6 +47,7 @@ usage(const char *program)
         "  --max-connections N     Connections to serve (default 1)\n"
         "  --version               Print experiment version and exit\n"
         "  --scheduler NAME        Sender scheduler, including original_minrtt, peekaboo, blest and ecf (default adaptive)\n"
+        "  --adaptive-warmup-seconds SEC  Fixed adaptive/adaptive-v2 warmup, e.g. 0.1 or 1; default legacy 0.5--0.8 s\n"
         "  --adaptive-arrival-mode off|shadow|enforce  (default off)\n"
         "  --adaptive-arrival-KEY VALUE  Configure any arrival v1 field (use underscores)\n"
         "  --log-level N           0=debug, 1=info, 2=warn, 3=error (default 0)\n"
@@ -153,6 +156,13 @@ parse_args(int argc, char **argv, server_options_t *options)
             strcpy(key, argv[i] + 19);
             for (char *p = key; *p; ++p) if (*p == '-') *p = '_';
             if (need_value(argc, argv, &i, &value) || xqc_arrival_config_option(&options->arrival, key, value)) return -1;
+        } else if (strcmp(argv[i], "--adaptive-warmup-seconds") == 0) {
+            if (need_value(argc, argv, &i, &value) != 0
+                || netins_udp_parse_seconds_us(value, &options->adaptive_warmup_us) != 0)
+            {
+                fprintf(stderr, "--adaptive-warmup-seconds requires positive decimal seconds (up to 6 decimal places)\n");
+                return -1;
+            }
         } else if (strcmp(argv[i], "--scheduler") == 0) {
             if (need_value(argc, argv, &i, &options->scheduler_name) != 0
                 || parse_scheduler(options->scheduler_name, &options->scheduler) != 0)
@@ -229,6 +239,13 @@ parse_args(int argc, char **argv, server_options_t *options)
 
     int has_certificate = options->certificate_file != NULL;
     int has_private_key = options->private_key_file != NULL;
+    if (options->adaptive_warmup_us
+        && options->scheduler != NETINS_UDP_SCHEDULER_ADAPTIVE
+        && options->scheduler != NETINS_UDP_SCHEDULER_ADAPTIVE_V2)
+    {
+        fprintf(stderr, "--adaptive-warmup-seconds requires --scheduler adaptive or adaptive-v2\n");
+        return -1;
+    }
     return xqc_arrival_config_validate(&options->arrival) == 0
         && (options->arrival.mode == XQC_ARRIVAL_OFF || strcmp(options->scheduler_name, "adaptive-v2") == 0)
         && has_certificate == has_private_key
@@ -274,6 +291,9 @@ configure_server(netins_udp_t *server, const server_options_t *options)
     netins_udp_zlog_config_t zlog = NETINS_UDP_ZLOG_CONFIG_INITIALIZER;
     netins_udp_tls_config_t tls = NETINS_UDP_TLS_CONFIG_INITIALIZER;
     int scheduler = options->scheduler;
+
+    if (netins_udp_set_opt(server, NETINS_UDP_OPT_ADAPTIVE_WARMUP_US,
+            &options->adaptive_warmup_us, sizeof(options->adaptive_warmup_us)) != 0) { return -1; }
 
     if (netins_udp_set_opt(server, NETINS_UDP_OPT_ADAPTIVE_ARRIVAL_V1,
             &options->arrival, sizeof(options->arrival)) != 0) return -1;
@@ -361,7 +381,7 @@ main(int argc, char **argv)
         return EXIT_SUCCESS;
     }
     if (argc == 2 && strcmp(argv[1], "--telemetry-capabilities") == 0) {
-        puts("{\"transport_schema\":2,\"event_schema\":1,\"hol_event_accounting\":true,\"segmented_writer\":true,\"observer_revision\":2,\"clock_domain\":\"CLOCK_MONOTONIC\",\"task_checkpoint\":true,\"get_task_confirmation\":true,\"adaptive_arrival_schema\":1,\"adaptive_v2\":true}");
+        puts("{\"transport_schema\":2,\"event_schema\":1,\"hol_event_accounting\":true,\"segmented_writer\":true,\"observer_revision\":2,\"clock_domain\":\"CLOCK_MONOTONIC\",\"task_checkpoint\":true,\"get_task_confirmation\":true,\"adaptive_arrival_schema\":1,\"adaptive_v2\":true,\"adaptive_metrics_revision\":1}");
         return EXIT_SUCCESS;
     }
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
@@ -397,6 +417,9 @@ main(int argc, char **argv)
            " root=%s scheduler=%s\n",
         options.bind_address, options.port, options.root_path,
         options.scheduler_name);
+    printf("adaptive_warmup mode=%s configured_us=%" PRIu64 "\n",
+        options.adaptive_warmup_us ? "fixed_duration" : "legacy_thresholds",
+        options.adaptive_warmup_us);
     printf("source_build_id=%s\n", xqc_arrival_source_build_id());
     printf("adaptive_arrival scheduler=%s mode=%s model=%s\n", options.scheduler_name,
         xqc_arrival_mode_name(options.arrival.mode), XQC_ARRIVAL_MODEL);
