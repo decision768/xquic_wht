@@ -31,7 +31,8 @@ Single-link baselines are recorded under single_link/. Warmup logs are excluded 
 默认在各轮轮换聚合算法的顺序，各组单链路使用相同顺序。
 GET 轮换云端发送算法，板卡接收端固定 adaptive。POST 轮换板卡发送算法，
 云端接收端固定 adaptive。服务端需要先部署支持 --scheduler 的配套版本。
-仅在所需服务端算法变化时重启，核对启动输出中的实际算法后才开始传输。
+所需服务端算法或预热时长变化时重启，核对启动输出中的实际算法和指定预热时长后才开始传输。
+聚合预热扫描入口复用本文件的参数解析、逐用例预热设置和服务端生命周期管理。
 The controller persists each client's stdout/stderr separately for audit.
 Server startup output is kept in the existing remote session directory until cleanup.
 """
@@ -575,6 +576,12 @@ def validate_order(value: str) -> List[str]:
     if set(modes) != set(MODE_INTERFACES):
         raise argparse.ArgumentTypeError("order必须恰好包含 rmnet、usb、agg")
     return modes
+
+
+def validate_aggregate_order(value: str) -> List[str]:
+    if value.strip().lower() != "agg":
+        raise argparse.ArgumentTypeError("本入口只测试聚合传输，--order 必须为 agg")
+    return ["agg"]
 
 
 def validate_remote_path(path: str) -> str:
@@ -1843,7 +1850,13 @@ def configure_console_logging() -> None:
 
 
 def parse_gx_args(argv: Optional[Sequence[str]] = None, *, get_only=False,
-                  description=None, remote_path_help=None, single_link_remote_path=None):
+                  description=None, remote_path_help=None, single_link_remote_path=None,
+                  aggregate_only=False, iteration_options=("--iterations",), configure_parser=None):
+    """Parse shared options, with optional aggregate-only and sweep CLI extensions.
+
+    Sweep entry points supply iteration aliases and register round-count options
+    through configure_parser before parsing; ordinary entry points use the defaults.
+    """
     script_dir = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(
         description=description or (
@@ -1957,7 +1970,7 @@ def parse_gx_args(argv: Optional[Sequence[str]] = None, *, get_only=False,
     parser.add_argument("--get-confirm-timeout-ms", type=int, default=DEFAULT_GET_CONFIRM_TIMEOUT_MS,
                         help="每次 GET 等待云端收尾确认的时限（默认 %(default)s ms）")
 
-    parser.add_argument("--iterations", type=int, default=DEFAULT_ITERATIONS)
+    parser.add_argument(*iteration_options, dest="iterations", type=int, default=DEFAULT_ITERATIONS)
     parser.add_argument(
         "--direction",
         choices=("get",) if get_only else ("both", "get", "post"),
@@ -1967,9 +1980,9 @@ def parse_gx_args(argv: Optional[Sequence[str]] = None, *, get_only=False,
     )
     parser.add_argument(
         "--order",
-        type=validate_order,
-        default=validate_order(DEFAULT_MODE_ORDER),
-        help="按 rmnet 和 usb 的相对顺序在首尾和各聚合之间各测一遍",
+        type=validate_aggregate_order if aggregate_only else validate_order,
+        default=["agg"] if aggregate_only else validate_order(DEFAULT_MODE_ORDER),
+        help="本入口固定 agg" if aggregate_only else "按 rmnet 和 usb 的相对顺序在首尾和各聚合之间各测一遍",
     )
     parser.add_argument(
         "--retries",
@@ -2047,6 +2060,8 @@ def parse_gx_args(argv: Optional[Sequence[str]] = None, *, get_only=False,
     add_observer_arguments(parser)
     # 高延迟链路的发送端可能在文件收完后继续收尾。
     parser.set_defaults(observer_checkpoint_timeout_s=120.0)
+    if configure_parser is not None:
+        configure_parser(parser)
     args = parser.parse_args(argv)
     if single_link_remote_path is not None and args.remote_path == args.single_link_remote_path:
         parser.error("单链路100MiB和聚合1GiB必须指定不同的源文件URL")
@@ -2211,6 +2226,7 @@ def start_server_quiet(
 ) -> int:
     if scheduler not in SUPPORTED_SCHEDULERS:
         raise ValueError(f"不支持的服务端调度算法：{scheduler}")
+    args._server_warmup_confirmed_us = None
     state_dir = posixpath.dirname(remote_pidfile)
     startup_file = posixpath.join(state_dir, f"server_startup_{scheduler}_{time.time_ns()}.log")
     startup_error_file = posixpath.splitext(startup_file)[0] + ".stderr.log"
@@ -2292,6 +2308,13 @@ def start_server_quiet(
                         raise RuntimeError(
                             f"服务端算法不匹配：计划={scheduler}，启动输出={actual_scheduler}"
                         )
+                    expected_warmup = warmup_observability.configuration(args, scheduler)["adaptive_warmup_us"]
+                    if expected_warmup is not None:
+                        actual_warmup = re.search(r"^adaptive_warmup mode=fixed_duration configured_us=(\d+)[ \t]*\r?$",
+                                                  startup.output, re.MULTILINE)
+                        if actual_warmup is None or int(actual_warmup.group(1)) != expected_warmup:
+                            raise RuntimeError(f"服务端预热参数未确认或不匹配：计划={expected_warmup} us；拒绝开始传输")
+                        args._server_warmup_confirmed_us = int(actual_warmup.group(1))
                     args._arrival_server_build = {}
                     if scheduler == "adaptive-v2":
                         source = re.search(r"^source_build_id=(\S+)$", startup.output, re.MULTILINE)
@@ -3631,6 +3654,8 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
     started_cases = set()
     last_block = None
     current_server_scheduler: Optional[str] = None
+    current_server_warmup: Optional[str] = None
+    requested_warmup = getattr(args, "adaptive_warmup_seconds", None)
     remote_activity_started = False
     interrupted = False
     fatal_error = ""
@@ -3697,6 +3722,8 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
 
         observe(args, "start")
         for case in plan:
+            args.adaptive_warmup_seconds = getattr(case, "adaptive_warmup_seconds", None) or requested_warmup
+            server_warmup = warmup_observability.configuration(args, case.server_scheduler)["adaptive_warmup_seconds"]
             round_index, direction, mode = case.round, case.direction, case.mode
             if direction == "get":
                 _, get_expected_size, get_expected_sha = get_sources[case.remote_path]
@@ -3718,7 +3745,7 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                          case.scheduler)
             if new_block and last_block is not None and args.algorithm_cooldown_s > 0:
                 time.sleep(args.algorithm_cooldown_s)
-            if server_started and current_server_scheduler != case.server_scheduler:
+            if server_started and (current_server_scheduler, current_server_warmup) != (case.server_scheduler, server_warmup):
                 if not stop_server(server, server_pid, args.server_executable, remote_pidfile, session):
                     raise RuntimeError("无法确认原服务端已停止，拒绝切换算法或开始传输")
                 arrival_benchmark.collect(server, remote_state_dir, log_root)
@@ -3739,11 +3766,13 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                     server, args, max_connections, remote_pidfile, session,
                     scheduler=case.server_scheduler)
                 current_server_scheduler = case.server_scheduler
+                current_server_warmup = server_warmup
                 append_json_record(log_root / "server_starts.jsonl", {
                     **case_metadata(case, session), "server_pid": server_pid,
                     **getattr(args, "_arrival_server_build", {}),
                     "started_at": datetime.now().isoformat(),
-                    "verification": "startup_scheduler_and_listening_port",
+                    "confirmed_adaptive_warmup_us": getattr(args, "_server_warmup_confirmed_us", None),
+                    "verification": "startup_scheduler_warmup_and_listening_port" if server_warmup is not None else "startup_scheduler_and_listening_port",
                 })
             last_block = case.block_id
             started_cases.add(case.case_id)
