@@ -721,18 +721,23 @@ def board_preflight(
     for interface in ("rmnet_data0", "usb0"):
         variable = interface.replace("-", "_")
         checks.append(
-            f"ip -o link show dev {q(interface)} "
-            "| grep -Eq '<([^,>]+,)*UP(,|>)'"
+            f"( ip -o link show dev {q(interface)} "
+            "| grep -Eq '<([^,>]+,)*UP(,|>)' || { "
+            f"printf '%s\\n' {q(f'interface {interface}: missing or not UP')} >&2; exit 9; }} )"
         )
         checks.append(
             f"src_{variable}=$(ip -o -4 addr show dev {q(interface)} "
             "| awk '{print $4; exit}')"
         )
-        checks.append(f"test -n \"$src_{variable}\"")
         checks.append(
-            f"ip -4 route get {q(args.quic_host)} "
+            f"( test -n \"$src_{variable}\" || {{ "
+            f"printf '%s\\n' {q(f'interface {interface}: no IPv4 address')} >&2; exit 10; }} )"
+        )
+        checks.append(
+            f"( ip -4 route get {q(args.quic_host)} "
             f"from \"${{src_{variable}%/*}}\" "
-            f"oif {q(interface)} >/dev/null"
+            f"oif {q(interface)} >/dev/null || {{ "
+            f"printf '%s\\n' {q(f'interface {interface}: no IPv4 route to {args.quic_host}')} >&2; exit 11; }} )"
         )
     if verify_sha256:
         checks.append("command -v sha256sum >/dev/null")
@@ -749,7 +754,7 @@ def board_preflight(
     # Refuse to benchmark while an older marked API client/monitor is still
     # running. Killing it automatically could interrupt another controller.
     checks.append(
-        "conflict_pids=''; "
+        "( conflict_pids=''; "
         "for env_file in /proc/[0-9]*/environ; do "
         "[ -r \"$env_file\" ] || continue; "
         "if tr '\\000' '\\n' < \"$env_file\" 2>/dev/null "
@@ -757,10 +762,10 @@ def board_preflight(
         "pid=${env_file#/proc/}; pid=${pid%/environ}; conflict_pids=\"$conflict_pids $pid\"; "
         "fi; done; "
         "if [ -n \"$conflict_pids\" ]; then "
-        "printf 'existing benchmark process(es):%s\\n' \"$conflict_pids\" >&2; exit 8; fi"
+        "printf 'existing benchmark process(es):%s\\n' \"$conflict_pids\" >&2; exit 8; fi )"
     )
     result = board.run(" && ".join(checks), timeout_s=30)
-    if result.exit_code != 0:
+    if result.exit_code != 0 or result.timed_out or result.truncated:
         raise RuntimeError(f"板卡预检失败:\n{result.diagnostic_output}")
     # Pending session journals were recovered before preflight. Current-session
     # artifacts are removed per attempt and again in the final cleanup.
@@ -1612,6 +1617,17 @@ def parse_client_result(
     return not errors, parsed, "; ".join(errors)
 
 
+def log_client_failure(command_result: CommandResult, error: str,
+                       raw_stdout_path: Path, raw_stderr_path: Path) -> None:
+    """Expose the API's original failure before waiting for observer checkpoints."""
+    LOG.error("业务传输失败（观测验收前）: %s", error)
+    LOG.error("客户端原始日志: stdout=%s stderr=%s", raw_stdout_path, raw_stderr_path)
+    for stream, output in (("stderr", command_result.stderr), ("stdout", command_result.output)):
+        tail = "\n".join(output[-8192:].splitlines()[-30:]).strip()
+        if tail:
+            LOG.error("客户端 %s 末尾（最多30行、8192字符）:\n%s", stream, tail)
+
+
 def parse_get_fct(
     command_result: CommandResult,
     attempt_id: str,
@@ -2216,6 +2232,14 @@ def validate_server_scheduler_support(server: SSHRemote, args) -> None:
         )
 
 
+def scheduler_log_label(scheduler: str, warmup_us: Optional[int] = None) -> str:
+    if warmup_us is None:
+        return scheduler
+    whole_ms, fraction_us = divmod(warmup_us, 1000)
+    milliseconds = f"{whole_ms}.{fraction_us:03d}".rstrip("0") if fraction_us else str(whole_ms)
+    return f"{scheduler}-{milliseconds}ms"
+
+
 def start_server_quiet(
     server: SSHRemote,
     args,
@@ -2326,7 +2350,7 @@ def start_server_quiet(
                             adaptive_arrival_mode=expected_mode, resolved_scheduler=scheduler)
                     LOG.info(
                         "云端API服务端已就绪: pid=%s udp=%s scheduler=%s max_connections=%s",
-                        pid, args.quic_port, actual_scheduler, max_connections,
+                        pid, args.quic_port, scheduler_log_label(actual_scheduler, expected_warmup), max_connections,
                     )
                     return pid
                 # 端口可先于启动信息刷新就绪，继续在原有超时内等待。
@@ -3728,6 +3752,7 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
             if direction == "get":
                 _, get_expected_size, get_expected_sha = get_sources[case.remote_path]
             scheduler, cc = case.scheduler, case.cc
+            display_scheduler = case.scheduler_label or scheduler
             profile_root = log_root / case.profile
             if case.phase == "warmup":
                 profile_root = profile_root / "warmup"
@@ -3742,7 +3767,7 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                 LOG.info("========== %s 周期 %s/%s 算法=%s ==========",
                          case.phase, round_index,
                          args.warmup_cycles if case.phase == "warmup" else args.iterations,
-                         case.scheduler)
+                         display_scheduler)
             if new_block and last_block is not None and args.algorithm_cooldown_s > 0:
                 time.sleep(args.algorithm_cooldown_s)
             if server_started and (current_server_scheduler, current_server_warmup) != (case.server_scheduler, server_warmup):
@@ -3847,7 +3872,7 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                     case.baseline_position or "-",
                     direction,
                     ",".join(MODE_INTERFACES[mode]),
-                    scheduler,
+                    display_scheduler,
                     cc,
                     get_count,
                     attempt,
@@ -4104,12 +4129,14 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                 append_json_record(log_root / "attempts.jsonl", attempt_record)
                 for transfer in get_transfers:
                     LOG.info(
-                        "GET FCT: mode=%s round=%s attempt=%s file=%s/%s get_fct_us=%s "
+                        "GET FCT: scheduler=%s mode=%s round=%s attempt=%s file=%s/%s get_fct_us=%s "
                         "get_fct_mbps=%s status=%s confirmation=%s wait_us=%s",
-                        display_mode, round_index, attempt, transfer["iteration"], transfer["iterations"],
+                        display_scheduler, display_mode, round_index, attempt, transfer["iteration"], transfer["iterations"],
                         transfer["get_fct_us"], transfer["get_fct_mbps"], transfer["get_fct_status"],
                         transfer["confirmation_status"], transfer["confirmation_wait_us"],
                     )
+                if not success:
+                    log_client_failure(command_result, error, raw_stdout_path, raw_stderr_path)
                 if direction == "get":
                     observe(args, "record_get_fct", run_tag, get_metrics, get_transfers if get_count > 1 else None)
                 observation_result = observe(
@@ -4151,7 +4178,8 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                         "server_resource": server_resource,
                     }
                     LOG.info(
-                        "测试成功: mode=%s direction=%s filesize=%s time_ms=%s mbps=%s metric=%s",
+                        "测试成功: scheduler=%s mode=%s direction=%s filesize=%s time_ms=%s mbps=%s metric=%s",
+                        display_scheduler,
                         display_mode,
                         direction,
                         successful_row["filesize"],
@@ -4162,7 +4190,8 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                     break
 
                 LOG.error(
-                    "测试失败: mode=%s direction=%s round=%s attempt=%s reason=%s",
+                    "测试失败: scheduler=%s mode=%s direction=%s round=%s attempt=%s reason=%s",
+                    display_scheduler,
                     display_mode,
                     direction,
                     round_index,
