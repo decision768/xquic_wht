@@ -3764,10 +3764,14 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
             raw_client_dir.mkdir(parents=True, exist_ok=True)
             new_block = last_block != case.block_id
             if new_block:
-                LOG.info("========== %s 周期 %s/%s 算法=%s ==========",
-                         case.phase, round_index,
-                         args.warmup_cycles if case.phase == "warmup" else args.iterations,
-                         display_scheduler)
+                if getattr(args, "show_sweep_round_progress", False):
+                    LOG.info("========== %s 第 %s/%s 轮 算法=%s ==========",
+                             case.phase, case.sweep_round, args.sweep_rounds, display_scheduler)
+                else:
+                    LOG.info("========== %s 周期 %s/%s 算法=%s ==========",
+                             case.phase, round_index,
+                             args.warmup_cycles if case.phase == "warmup" else args.iterations,
+                             display_scheduler)
             if new_block and last_block is not None and args.algorithm_cooldown_s > 0:
                 time.sleep(args.algorithm_cooldown_s)
             if server_started and (current_server_scheduler, current_server_warmup) != (case.server_scheduler, server_warmup):
