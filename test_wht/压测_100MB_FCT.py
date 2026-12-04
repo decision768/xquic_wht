@@ -3493,8 +3493,9 @@ def append_get_transfer_rows(path, metadata, connection_attempt_id, attempt, tra
 def write_experiment_plan(root: Path, session: str, args, plan: Sequence[TestCase]) -> None:
     # 白名单快照：不序列化argparse整个对象，避免输出密码和私钥路径。
     profiles = list(dict.fromkeys(c.profile for c in plan if c.mode == "agg"))
-    position_counts = {p: [0] * len(profiles) for p in profiles}
+    position_counts = {}
     if args.execution_mode == "round-robin":
+        position_counts = {p: [0] * len(profiles) for p in profiles}
         cycle_orders: Dict[int, List[str]] = {}
         seen_blocks = set()
         for case in plan:
@@ -3745,6 +3746,7 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                 get_sources[remote_path] = (source_path, source_size, get_server_sha256(server, source_path))
 
         observe(args, "start")
+        last_logged_sweep_round = None
         for case in plan:
             args.adaptive_warmup_seconds = getattr(case, "adaptive_warmup_seconds", None) or requested_warmup
             server_warmup = warmup_observability.configuration(args, case.server_scheduler)["adaptive_warmup_seconds"]
@@ -3765,6 +3767,12 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
             new_block = last_block != case.block_id
             if new_block:
                 if getattr(args, "show_sweep_round_progress", False):
+                    orders = getattr(args, "round_warmup_orders_ms", None)
+                    if orders and case.sweep_round != last_logged_sweep_round:
+                        LOG.info("本轮预热顺序: 第 %s/%s 轮，%s ms",
+                                 case.sweep_round, args.sweep_rounds,
+                                 " → ".join(map(str, orders[case.sweep_round-1])))
+                        last_logged_sweep_round = case.sweep_round
                     LOG.info("========== %s 第 %s/%s 轮 算法=%s ==========",
                              case.phase, case.sweep_round, args.sweep_rounds, display_scheduler)
                 else:

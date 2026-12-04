@@ -5,7 +5,8 @@
 直接运行后依次输入轮次、文件大小和预热毫秒列表；回车采用默认值。
 命令行示例：python 压测_自定义预热_聚合.py -m 10 --warmup-ms 300 700 800
 选择已有1GiB源文件：追加 --file-size 1000；只检查计划：追加 --dry-run。
-500档=500MiB，1000档沿用已有1GiB文件；每轮每个预热值只传一份文件。
+500档=500MiB，1000档沿用已有1GiB文件；每轮随机打乱参数，每个值只传一份文件。
+至少两个参数时，相邻轮次的排列不重复；用--random-seed指定种子可复现顺序。
 沿用同目录原预热扫描入口及配套模块的SSH、观测、校验与清理流程。
 """
 from __future__ import annotations
@@ -15,7 +16,9 @@ import importlib.util
 import json
 from pathlib import Path
 import posixpath
+import random
 import re
+import secrets
 import sys
 
 
@@ -23,13 +26,14 @@ import sys
 DEFAULT_ROUNDS = 1
 DEFAULT_FILE_SIZE = 500
 DEFAULT_WARMUP_MS = (300, 700, 800)
+DEFAULT_RANDOM_SEED = None  # None每次自动随机；填整数可复现实验顺序。
 DEFAULT_OUTPUT_ROOT = str(Path(__file__).resolve().parent / "log_自定义预热_聚合")
 FILE_OPTIONS = {
     500: (500 * 1024 * 1024, "/upload/1-500MiB", "500MiB (524288000 B)"),
     1000: (1024 * 1024 * 1024, "/upload/1-1GiB", "1GiB (1073741824 B; 1000档)"),
 }
 DESCRIPTION = (
-    "Adaptive聚合GET自定义预热：每轮按输入顺序测试预热列表，每个参数传一份文件，不测单链路。"
+    "Adaptive聚合GET自定义预热：每轮随机打乱预热列表，每个参数传一份文件，不测单链路。"
     "轮次用--rounds/-m；预热毫秒用--warmup-ms 300 700 800；文件大小--file-size 500或1000，默认500。"
     "1000档使用已有1GiB文件。直接运行无参数时交互输入，也可用--interactive进入交互模式。"
 )
@@ -92,7 +96,9 @@ def _add_arguments(parser):
     parser.add_argument("--file-size", type=_file_size, choices=tuple(FILE_OPTIONS), default=DEFAULT_FILE_SIZE,
                         help="500=500MiB；1000=已有1GiB源文件；默认 %(default)s")
     parser.add_argument("--warmup-ms", nargs="+", default=list(DEFAULT_WARMUP_MS), metavar="MS",
-                        help="按输入顺序测试的预热毫秒列表，例如300 700 800；也接受逗号分隔")
+                        help="本次测试的预热毫秒列表，例如300 700 800；也接受逗号分隔，每轮自动打乱")
+    parser.add_argument("--random-seed", type=int, default=DEFAULT_RANDOM_SEED,
+                        help="可选随机种子；相同参数和种子可复现顺序，默认每次自动生成并保存")
     parser.add_argument("--interactive", action="store_true", help="依次输入轮次、文件大小和预热列表")
 
 
@@ -132,6 +138,8 @@ def parse_args(argv=None):
     args.remote_path = args.remote_path or default_source
     args.sweep_rounds = args.iterations
     args.show_sweep_round_progress = True
+    if args.random_seed is None:
+        args.random_seed = secrets.randbits(64)
     args.get_file_bytes_by_mode = {"agg": args.file_bytes}
     args.benchmark_profile = f"GET_custom_aggregate_size_{args.file_size}_warmup_list"
     engine.DEFAULT_REMOTE_PATH = args.remote_path
@@ -143,8 +151,17 @@ def parse_args(argv=None):
 
 def build_test_plan(args):
     plan = []
+    rng = random.Random(args.random_seed)
+    previous_order = None
+    args.round_warmup_orders_ms = []
     for number in range(1, args.sweep_rounds + 1):
-        for milliseconds in args.warmup_ms:
+        order = list(args.warmup_ms)
+        rng.shuffle(order)
+        while len(order) > 1 and order == previous_order:
+            rng.shuffle(order)
+        args.round_warmup_orders_ms.append(order)
+        previous_order = order
+        for milliseconds in order:
             profile = f"round_{number:04d}_adaptive_warmup_{milliseconds:04d}ms"
             block = f"measured_{profile}_r{number:04d}"
             plan.append(sweep.WarmupTestCase(
@@ -172,7 +189,9 @@ def write_experiment_plan(root, session, args, plan):
         file_bytes=args.file_bytes, aggregate_file_bytes=args.file_bytes, file_bytes_by_mode={"agg": args.file_bytes},
         files_per_connection=1, single_link_baselines=False, aggregation_comparison=None,
         sweep_rounds=args.sweep_rounds, tests_per_warmup_per_round=1, warmup_values_ms=args.warmup_ms,
-        execution_order="rounds_then_input_warmup_order", planned_transfers=len(plan),
+        execution_order="rounds_then_randomized_warmup_order", planned_transfers=len(plan),
+        random_seed=args.random_seed, round_warmup_orders_ms=args.round_warmup_orders_ms,
+        warmup_order_policy="shuffle_each_round_no_identical_adjacent_orders_if_multiple_values",
         planned_aggregate_transfers=len(plan), planned_single_link_transfers=0,
         measured_planned_get_bytes=len(plan)*args.file_bytes,
         adaptive_warmup=dict(mode="fixed_duration_sweep", values_ms=args.warmup_ms, source="per-case test_plan.csv"),
