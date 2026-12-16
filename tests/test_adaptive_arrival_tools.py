@@ -44,7 +44,22 @@ class ArrivalTools(unittest.TestCase):
         self.assertIn("--adaptive-arrival-mode", argv)
         self.assertEqual(argv[argv.index("--adaptive-arrival-mode")+1], "shadow")
         self.assertEqual(bench.server_arguments(args, "adaptive", "/tmp/state"), "")
+        args.schedulers.append("adaptive-q1")
+        q1 = next(c for c in namespace["build_test_plan"](args) if c.scheduler == "adaptive-q1")
+        self.assertEqual((q1.adaptive_arrival_mode, q1.scheduler_label), ("off", "adaptive-q1"))
+        self.assertEqual(bench.resolved_scheduler(q1.server_scheduler), "adaptive-v2")
+        self.assertEqual(bench.server_environment(args, "adaptive-q1"), "XQC_ADAPTIVE_Q1_US=10000 ")
+        self.assertEqual(bench.server_environment(args, "adaptive-v2"), "XQC_ADAPTIVE_Q1_US=0 ")
+        args.adaptive_q1_us = 5000
+        self.assertEqual(bench.server_environment(args, "adaptive-q1"), "XQC_ADAPTIVE_Q1_US=5000 ")
+        self.assertEqual(shlex.split(bench.server_arguments(args, "adaptive-q1", "/tmp/state"))[1], "off")
         args.direction = "post"
+        with self.assertRaisesRegex(ValueError, "requires aggregate GET"):
+            namespace["build_test_plan"](args)
+        args.schedulers.remove("adaptive-q1")
+        with self.assertRaisesRegex(ValueError, "--adaptive-q1-us requires"):
+            namespace["build_test_plan"](args)
+        args.adaptive_q1_us = None
         post = namespace["build_test_plan"](args)
         self.assertTrue(all(c.adaptive_arrival_mode == "off" for c in post))
         args.adaptive_arrival_option = ["rate_sample_capacity=17"]
@@ -70,6 +85,34 @@ class ArrivalTools(unittest.TestCase):
             with self.assertRaises(OSError):
                 bench.collect(remote, "/tmp/state", directory)
             self.assertFalse(remote.removed)
+
+    def test_q1_archive_marks_connection_configuration(self):
+        records = [
+            {"event": "config", "conn_uid": 11, "scheduler_variant": "adaptive-q1", "mode": "off", "q1_queue_us": 5000},
+            {"event": "config", "conn_uid": 22, "scheduler_variant": "adaptive-q1", "mode": "off", "q1_queue_us": 10000},
+            *({"event": "stream_bind", "conn_uid": i, "transfer_id": f"r{i}"} for i in (11, 22, 33)),
+        ]
+        payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records).encode()
+
+        class Remote:
+            def run(self, command, **kwargs):
+                output = ""
+                if "find " in command:
+                    output = "/tmp/state/adaptive_arrival/events.transport.000000.jsonl\n"
+                elif "sha256sum" in command:
+                    output = hashlib.sha256(payload).hexdigest() + " file\n"
+                return argparse.Namespace(exit_code=0, timed_out=False, truncated=False, output=output)
+
+            def download(self, remote, local):
+                local.write_bytes(payload)
+
+        with tempfile.TemporaryDirectory() as directory:
+            bench.collect(Remote(), "/tmp/state", directory, expected_q1=5000)
+            manifest = json.loads((Path(directory) / "adaptive_arrival" / "manifest.json").read_text())
+            result = manifest["q1_config_checks"][0]
+            self.assertEqual(result["status"], "conflict")
+            self.assertEqual({r["transfer_ids"][0]: r["status"] for r in result["connections"]},
+                             {"r11": "verified", "r22": "conflict", "r33": "missing"})
 
     def test_p0_role_switch_with_new_and_legacy_labels(self):
         def sample(kind, time, primary, counts, **fields):

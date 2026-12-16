@@ -17,7 +17,7 @@ typedef struct {
     xqc_arrival_rate_t rates[XQC_ARRIVAL_CAP];
     xqc_arrival_ack_t acks[XQC_ARRIVAL_CAP];
     unsigned nr, na;
-    uint64_t ack_seq;
+    uint64_t ack_seq, bucket_srtt_us, bucket_width_us;
 } xqc_arrival_history_t;
 typedef struct {
     uint64_t path_id, now_us, C, I, Z, L, srtt_us, raw_bw, pacing_Bps;
@@ -26,15 +26,15 @@ typedef struct {
     int pacing_on, bbr_full, priority_pending, socket_blocked;
 } xqc_arrival_snapshot_t;
 typedef struct {
-    int valid, rate_metadata_known, ack_age_known, service_known;
+    int valid, admitted, rate_metadata_known, ack_age_known, service_known;
     xqc_arrival_invalid_t reason;
-    uint64_t W_us, service_us, network_us, cost_us, next_event_us;
+    uint64_t admit_us, W_us, service_us, network_us, cost_us, next_event_us;
     uint64_t r_hat, rate_age, rate_span, ack_age, ack_gap, ack_bytes;
     unsigned events, rate_count, ack_count;
     xqc_arrival_snapshot_t snapshot;
 } xqc_arrival_prediction_t;
 void xqc_arrival_history_rate(xqc_arrival_history_t *, const xqc_arrival_config_t *,
-    uint64_t now, uint64_t rate, uint64_t interval, int limited, unsigned phase);
+    uint64_t now, uint64_t rate, uint64_t interval, uint64_t srtt_us, int limited, unsigned phase);
 void xqc_arrival_history_ack(xqc_arrival_history_t *, const xqc_arrival_config_t *,
     uint64_t now, uint64_t actual_freed);
 xqc_arrival_prediction_t xqc_arrival_predict(const xqc_arrival_config_t *,

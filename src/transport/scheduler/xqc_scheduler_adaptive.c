@@ -1081,9 +1081,9 @@ xqc_adaptive_adjust(xqc_adaptive_scheduler_t *adaptive,
 static xqc_adaptive_candidate_t *
 xqc_adaptive_pick_bulk(xqc_adaptive_scheduler_t *adaptive,
     xqc_adaptive_candidate_t *candidates, size_t count,
-    size_t packet_size, xqc_bool_t *intentionally_blocked,
+    size_t packet_size, xqc_bool_t *intentionally_blocked, xqc_bool_t *queue_blocked,
     xqc_adaptive_pick_reason_t *pick_reason, xqc_connection_t *conn,
-    xqc_packet_out_t *packet_out, int reinject, xqc_usec_t now, int arrival_enabled)
+    xqc_packet_out_t *packet_out, int reinject, int check_cwnd, xqc_usec_t now, int arrival_enabled)
 {
     xqc_adaptive_candidate_t *primary = xqc_adaptive_find_candidate(
         candidates, count, adaptive->primary_path_id);
@@ -1114,6 +1114,29 @@ xqc_adaptive_pick_bulk(xqc_adaptive_scheduler_t *adaptive,
         }
         return primary->can_send ? primary : NULL;
     }
+    int q1 = check_cwnd && xqc_adaptive_q1_eligible(conn, packet_out, count, reinject);
+    unsigned secondary_allow = XQC_Q1_ALLOW | XQC_Q1_TOP_UP;
+    if (q1 && (primary->can_send || secondary->can_send)) {
+        if (secondary->can_send) {
+            secondary_allow = xqc_adaptive_q1_allow(conn, secondary->path, packet_size);
+        }
+        if (primary->can_send
+            && !(xqc_adaptive_q1_allow(conn, primary->path, packet_size) & XQC_Q1_ALLOW))
+        {
+            if (secondary->can_send && (secondary_allow & XQC_Q1_TOP_UP)) {
+                *pick_reason = XQC_ADAPTIVE_PICK_BEST_FALLBACK;
+                return secondary;
+            }
+            xqc_adaptive_q1_pause(conn, packet_out, primary->path, secondary->path, 1, now);
+            *queue_blocked = XQC_TRUE;
+            return NULL;
+        }
+        if (!primary->can_send && !(secondary_allow & XQC_Q1_ALLOW)) {
+            xqc_adaptive_q1_pause(conn, packet_out, primary->path, secondary->path, 0, now);
+            *queue_blocked = XQC_TRUE;
+            return NULL;
+        }
+    }
     if (!secondary->can_send) {
         if (adaptive->sched_diag.enabled || adaptive->observer_enabled) {
             adaptive->probe_considered++;
@@ -1141,7 +1164,8 @@ xqc_adaptive_pick_bulk(xqc_adaptive_scheduler_t *adaptive,
     if (window_total > 0) {
         double allowed = (double)(window_total + packet_size)
                        * adaptive->probe_pct / 100.0 + (double)packet_size;
-        probe_allowed = (double)(secondary->window_sent + packet_size) <= allowed;
+        probe_allowed = (secondary_allow & XQC_Q1_ALLOW)
+                        && (double)(secondary->window_sent + packet_size) <= allowed;
     }
 
     if (primary->can_send) {
@@ -1224,6 +1248,7 @@ xqc_adaptive_get_path_core(void *scheduler, xqc_connection_t *conn,
     xqc_bool_t has_active = XQC_FALSE;
     xqc_bool_t has_sendable = XQC_FALSE;
     xqc_bool_t intentionally_blocked = XQC_FALSE;
+    xqc_bool_t queue_blocked = XQC_FALSE;
     xqc_adaptive_pick_reason_t pick_reason = XQC_ADAPTIVE_PICK_NONE;
     xqc_usec_t now = xqc_monotonic_timestamp();
     size_t packet_size = xqc_adaptive_packet_size(packet_out);
@@ -1419,11 +1444,12 @@ xqc_adaptive_get_path_core(void *scheduler, xqc_connection_t *conn,
             xqc_arrival_roles(conn, adaptive->primary_path_id, secondary, count == 2 && adaptive->primary_valid, now);
         }
         selected = xqc_adaptive_pick_bulk(adaptive, candidates, count,
-            packet_size, &intentionally_blocked, &pick_reason, conn, packet_out, reinject, now,
+            packet_size, &intentionally_blocked, &queue_blocked, &pick_reason, conn,
+            packet_out, reinject, check_cwnd, now,
             conn->scheduler_callback->xqc_scheduler_get_path == xqc_adaptive_v2_scheduler_cb.xqc_scheduler_get_path);
     }
 
-    if (xqc_arrival_is_defer(conn, packet_out)) { return NULL; }
+    if (queue_blocked || xqc_arrival_is_defer(conn, packet_out)) { return NULL; }
 
     if (selected == NULL && intentionally_blocked) {
         adaptive->no_sendable_count++;

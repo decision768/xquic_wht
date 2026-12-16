@@ -26,6 +26,11 @@ typedef struct {
     int used, socket_blocked;
     uint64_t socket_attempt;
 } arrival_path_t;
+enum {
+    AR_PRIORITY_RECOVERY = 1, AR_PRIORITY_PATH_STATE = 2,
+    AR_PRIORITY_QUEUE = 4, AR_PRIORITY_RETRANS = 8, AR_PRIORITY_PROBE = 16
+};
+
 struct xqc_arrival_s {
     xqc_arrival_config_t config;
     arrival_path_t paths[XQC_MAX_PATHS_COUNT];
@@ -47,7 +52,15 @@ struct xqc_arrival_s {
     uint64_t wait_us, max_wait, recovered, legacy, exhausted, invalidated, skips;
     uint64_t progress, scan_hits, timer_wakes, ack_wakes, lateness, calls, events, cpu_us;
     uint64_t sampled_out, dropped, lifecycle_dropped;
+    uint64_t priority_recovery, priority_path, priority_queue, priority_retrans, priority_probe;
+    uint32_t q1_us;
+    uint64_t q1_uid, q1_since, q1_due, q1_pauses, q1_pause_us, q1_bypasses, q1_wakeups;
+    uint64_t q1_paths[2];
+    unsigned q1_progress;
+    int q1_paused, q1_top_up;
 };
+static void q1_finish_pause(xqc_arrival_t *, xqc_usec_t);
+
 static int enforcing(xqc_connection_t *c)
 { return c->arrival && c->arrival->config.mode==XQC_ARRIVAL_ENFORCE; }
 static void emit(xqc_arrival_t *a,const char *s,int lifecycle)
@@ -63,6 +76,7 @@ static void config_event(xqc_arrival_t *a)
       "\"event\":\"config\",\"conn_uid\":%"PRIu64",\"scheduler_name\":\"adaptive-v2\","
       "\"endpoint\":\"server\",\"mode\":\"%s\",\"model_version\":\"%s\","
       "\"queue_model\":\"grouped_bytes_v1\",\"source_build_id\":\"%s\","
+      "\"scheduler_variant\":\"%s\",\"q1_queue_us\":%u,\"predictor_revision\":2,"
       "\"margin_is_statistical_confidence\":false,\"predict_horizon_us\":%u,"
       "\"max_defer_episode_us\":%u,\"max_defer_stream_us\":%u,\"recheck_interval_us\":%u,"
       "\"gain_margin_floor_us\":%u,\"gain_margin_rtt_ratio\":%.9g,"
@@ -70,6 +84,7 @@ static void config_event(xqc_arrival_t *a)
       "\"min_ack_batches\":%u,\"max_sim_events_per_path\":%u,\"max_waiting_streams\":%u,"
       "\"schedule_scan_budget\":%u,\"prediction_log_limit_per_s\":%u}",
       a->conn_uid,xqc_arrival_mode_name(c->mode),XQC_ARRIVAL_MODEL,xqc_arrival_source_build_id(),
+      a->q1_us ? "adaptive-q1" : "adaptive-v2", a->q1_us,
       c->predict_horizon_us,c->max_defer_episode_us,c->max_defer_stream_us,c->recheck_interval_us,
       c->gain_margin_floor_us,c->gain_margin_rtt_ratio,c->min_valid_rate_samples,
       c->rate_sample_capacity,c->ack_batch_capacity,c->min_ack_batches,c->max_sim_events_per_path,
@@ -158,11 +173,19 @@ void xqc_arrival_conn_init(xqc_connection_t *c)
     /* No global counter or wall clock; connection-local monotonic identity plus SCID hash. */
     a->conn_uid=c->conn_create_time;
     for(unsigned i=0;i<c->scid_set.user_scid.cid_len;i++) a->conn_uid=(a->conn_uid^c->scid_set.user_scid.cid_buf[i])*1099511628211ULL;
+    const char *q1 = c->engine->eng_type == XQC_ENGINE_SERVER && !a->config.mode
+        ? getenv("XQC_ADAPTIVE_Q1_US") : NULL;
+    if (q1 && *q1 && strspn(q1, "0123456789") == strlen(q1)) {
+        unsigned long long us = strtoull(q1, NULL, 10);
+        if (us <= UINT32_MAX) {
+            a->q1_us = (uint32_t)us;
+        }
+    }
     c->arrival=a;
 }
 static void summary(xqc_arrival_t *a)
 {
-    char b[3000],inv[800]; size_t n=0;
+    char b[4000],inv[800]; size_t n=0;
     for(unsigned i=1;i<AR_REASON_COUNT;i++) n+=(size_t)snprintf(inv+n,sizeof(inv)-n,"%s\"%s\":%"PRIu64,i==1?"":",",xqc_arrival_invalid_name(i),a->invalid[i]);
     snprintf(b,sizeof(b),"{\"family\":\"adaptive_arrival_events\",\"schema_version\":1,\"event\":\"summary\","
       "\"conn_uid\":%"PRIu64",\"eligible_fallback_calls\":%"PRIu64",\"predict_valid_pairs\":%"PRIu64","
@@ -173,15 +196,22 @@ static void summary(xqc_arrival_t *a)
       "\"scan_budget_hits\":%"PRIu64",\"timer_wakes\":%"PRIu64",\"ACK_early_wakes\":%"PRIu64","
       "\"timer_lateness_us\":%"PRIu64",\"prediction_calls\":%"PRIu64",\"sim_events\":%"PRIu64","
       "\"prediction_cpu_us\":%"PRIu64",\"sampled_out\":%"PRIu64",\"dropped_records\":%"PRIu64","
+      "\"priority_recovery\":%"PRIu64",\"priority_path\":%"PRIu64",\"priority_queue\":%"PRIu64","
+      "\"priority_retrans\":%"PRIu64",\"priority_probe\":%"PRIu64","
+      "\"q1_pauses\":%"PRIu64",\"q1_pause_us\":%"PRIu64",\"q1_bypasses\":%"PRIu64",\"q1_wakeups\":%"PRIu64","
       "\"lifecycle_dropped\":%"PRIu64",\"send_counter_stage\":\"path_queue_handoff\",\"mechanism_complete\":%s}",a->conn_uid,a->eligible,a->pairs,inv,a->would_wait,a->shadow_wait,
       a->episodes,a->wait_us,a->max_wait,a->recovered,a->legacy,a->exhausted,a->invalidated,a->peak,a->skips,
       a->progress,a->scan_hits,a->timer_wakes,a->ack_wakes,a->lateness,a->calls,a->events,a->cpu_us,
-      a->sampled_out,a->dropped,a->lifecycle_dropped,a->lifecycle_dropped?"false":"true"); emit(a,b,1);
+      a->sampled_out,a->dropped,a->priority_recovery,a->priority_path,a->priority_queue,
+      a->priority_retrans,a->priority_probe,a->q1_pauses,
+      a->q1_pause_us+(a->q1_uid ? xqc_monotonic_timestamp()-a->q1_since : 0),
+      a->q1_bypasses,a->q1_wakeups,a->lifecycle_dropped,a->lifecycle_dropped?"false":"true"); emit(a,b,1);
 }
 void xqc_arrival_conn_close(xqc_connection_t *c)
 {
     xqc_arrival_t *a=c->arrival; if(!a)return;
     uint64_t now=xqc_monotonic_timestamp();
+    q1_finish_pause(a, now);
     for(unsigned i=0;i<16;i++)if(a->waits[i].used)finish(c,&a->waits[i],"connection_close",now,UINT64_MAX,0,1);
     summary(a);
     if(a->timer>=0)xqc_timer_unregister_gp_timer(&c->conn_timer_manager,a->timer);
@@ -198,6 +228,7 @@ void xqc_arrival_stream_close(xqc_connection_t *c,uint64_t id)
 void xqc_arrival_packet_gone(xqc_connection_t *c,xqc_packet_out_t *p)
 {
     xqc_arrival_t *a=c->arrival; if(!a)return;
+    if (a->q1_uid && a->q1_uid == p->po_arrival_uid) q1_finish_pause(a, xqc_monotonic_timestamp());
     if(a->cursor==p) {a->cursor=NULL;a->cursor_uid=0;}
     if(a->resume==p)a->resume=NULL;
     if(a->urgent==p)a->urgent=NULL;
@@ -236,6 +267,9 @@ void xqc_arrival_path_reset(xqc_connection_t *c,uint64_t id)
 {
     xqc_arrival_t *a=c->arrival; if(!a)return;
     for(unsigned i=0;i<XQC_MAX_PATHS_COUNT;i++)if(a->paths[i].used && a->paths[i].path_id==id)memset(&a->paths[i],0,sizeof(a->paths[i]));
+    if (a->q1_uid && (a->q1_paths[0] == id || a->q1_paths[1] == id)) {
+        q1_finish_pause(a, xqc_monotonic_timestamp());
+    }
     for(unsigned i=0;i<16;i++)if(a->waits[i].used)finish(c,&a->waits[i],"path_reset",xqc_monotonic_timestamp(),UINT64_MAX,0,0);
     arm(c,xqc_monotonic_timestamp());
 }
@@ -260,6 +294,7 @@ void xqc_arrival_rate(xqc_send_ctl_t *ctl,uint64_t now,int valid)
     xqc_arrival_history_t *h=history(a,ctl->ctl_path->path_id);
     xqc_bbr_info_interface_t *info=ctl->ctl_cong_callback->xqc_cong_ctl_info_cb;
     if(h)xqc_arrival_history_rate(h,&a->config,now,ctl->sampler.delivery_rate,ctl->sampler.interval,
+        ctl->ctl_first_rtt_sample_time ? xqc_send_ctl_get_srtt(ctl) : 0,
         ctl->sampler.is_app_limited,info&&info->mode?info->mode(ctl->ctl_cong):0);
 }
 void xqc_arrival_frame_written(xqc_stream_t *stream,xqc_packet_out_t *packet_out,size_t written)
@@ -292,6 +327,123 @@ static int pure(xqc_connection_t *c,xqc_packet_out_t *p,xqc_stream_t **out)
     }
     return 1;
 }
+int
+xqc_adaptive_q1_eligible(xqc_connection_t *c, xqc_packet_out_t *p, size_t count, int reinject)
+{
+    return c->arrival && c->arrival->q1_us && !reinject && count == 2
+        && p && p->po_arrival_uid && !c->conn_settings.enable_encode_fec
+        && xqc_list_empty(&c->conn_send_queue->sndq_send_packets_high_pri) && pure(c, p, NULL);
+}
+
+static unsigned
+q1_path_allow(xqc_arrival_t *a, xqc_path_ctx_t *path, uint64_t size)
+{
+    xqc_send_ctl_t *ctl = path->path_send_ctl;
+    xqc_pacing_t *pacing = &ctl->ctl_pacing;
+    uint64_t rate = xqc_send_ctl_get_pacing_rate(ctl);
+    if (!pacing->pacing_on || !rate || rate > UINT64_MAX / a->q1_us) {
+        return XQC_Q1_ALLOW | XQC_Q1_TOP_UP | XQC_Q1_UNAVAILABLE;
+    }
+    uint64_t budget = xqc_timer_is_set(&ctl->path_timer_manager, XQC_TIMER_PACING)
+        ? 0 : pacing->bytes_budget;
+    uint64_t horizon_bytes = rate * a->q1_us / 1000000;
+    uint64_t limit = xqc_max(size, budget + horizon_bytes);
+    uint64_t scheduled = path->path_schedule_bytes;
+    if (scheduled > limit - size) {
+        return 0;
+    }
+    return XQC_Q1_ALLOW | (scheduled <= budget ? XQC_Q1_TOP_UP : 0);
+}
+
+unsigned
+xqc_adaptive_q1_allow(xqc_connection_t *c, xqc_path_ctx_t *path, uint64_t size)
+{
+    unsigned allow = q1_path_allow(c->arrival, path, size);
+    c->arrival->q1_bypasses += (allow & XQC_Q1_UNAVAILABLE) != 0;
+    return allow;
+}
+
+static void
+q1_finish_pause(xqc_arrival_t *a, xqc_usec_t now)
+{
+    if (a->q1_uid) {
+        a->q1_pause_us += now - a->q1_since;
+        a->q1_uid = 0;
+    }
+    a->q1_paused = 0;
+    a->q1_due = 0;
+    a->q1_progress = 0;
+}
+
+void
+xqc_adaptive_q1_pause(xqc_connection_t *c, xqc_packet_out_t *p, xqc_path_ctx_t *primary,
+    xqc_path_ctx_t *secondary, int top_up, xqc_usec_t now)
+{
+    xqc_arrival_t *a = c->arrival;
+    if (a->q1_uid != p->po_arrival_uid) {
+        q1_finish_pause(a, now);
+        a->q1_uid = p->po_arrival_uid;
+        a->q1_since = now;
+        a->q1_pauses++;
+    }
+    a->q1_paused = 1;
+    a->q1_top_up = top_up;
+    a->q1_paths[0] = primary->path_id;
+    a->q1_paths[1] = secondary->path_id;
+    a->q1_progress = 0;
+}
+
+void
+xqc_adaptive_q1_scan(xqc_connection_t *c, xqc_list_head_t *head, xqc_usec_t now)
+{
+    xqc_arrival_t *a = c->arrival;
+    if (!a || !a->q1_uid) return;
+    a->q1_paused = 0;
+    a->q1_due = 0;
+    xqc_packet_out_t *first = xqc_list_empty(head) ? NULL
+        : xqc_list_entry(head->next, xqc_packet_out_t, po_list);
+    if (!first || first->po_arrival_uid != a->q1_uid) {
+        q1_finish_pause(a, now);
+    }
+}
+
+xqc_usec_t
+xqc_adaptive_q1_wakeup(xqc_connection_t *c, xqc_usec_t next)
+{
+    xqc_arrival_t *a = c->arrival;
+    if (!a || !a->q1_paused || !a->q1_progress) return next;
+    if (a->q1_due) return xqc_min(next, a->q1_due);
+
+    xqc_list_head_t *head = &c->conn_send_queue->sndq_send_packets;
+    if (xqc_list_empty(head)) return next;
+    xqc_packet_out_t *p = xqc_list_entry(head->next, xqc_packet_out_t, po_list);
+    if (p->po_arrival_uid != a->q1_uid) return next;
+
+    xqc_list_head_t *pos;
+    xqc_list_for_each(pos, &c->conn_paths_list) {
+        xqc_path_ctx_t *path = xqc_list_entry(pos, xqc_path_ctx_t, path_list);
+        unsigned bit = path->path_id == a->q1_paths[0] ? 1U
+            : path->path_id == a->q1_paths[1] ? 2U : 0;
+        if (!(a->q1_progress & bit) || !xqc_scheduler_path_eligible(path, p, 0)
+            || (path->path_flag & XQC_PATH_FLAG_SOCKET_ERROR)
+            || !xqc_scheduler_evaluate_path(path, p, 1, NULL))
+        {
+            continue;
+        }
+        unsigned needed = bit == 2 && a->q1_top_up ? XQC_Q1_TOP_UP : XQC_Q1_ALLOW;
+        if (q1_path_allow(a, path, p->po_used_size) & needed) {
+            xqc_usec_t due = xqc_monotonic_timestamp() + 1000;
+            if (next > due) {
+                a->q1_due = due;
+                a->q1_wakeups++;
+                return due;
+            }
+            break;
+        }
+    }
+    return next;
+}
+
 static xqc_arrival_prediction_t predict(xqc_connection_t *c,xqc_path_ctx_t *path,xqc_packet_out_t *p,uint64_t now)
 {
     xqc_send_ctl_t *ctl=path->path_send_ctl; xqc_sched_path_eval_t e;
@@ -314,13 +466,14 @@ static xqc_arrival_prediction_t predict(xqc_connection_t *c,xqc_path_ctx_t *path
     s.bbr_full=xqc_bbr_cb.xqc_cong_ctl_init_bbr
         && ctl->ctl_cong_callback->xqc_cong_ctl_init_bbr==xqc_bbr_cb.xqc_cong_ctl_init_bbr
         && info && info->full_bw_reached && info->full_bw_reached(ctl->ctl_cong);
-    if(info && info->recovery_mode && info->recovery_mode(ctl->ctl_cong))s.priority_pending=1;
+    if(info && info->recovery_mode && info->recovery_mode(ctl->ctl_cong))s.priority_pending|=AR_PRIORITY_RECOVERY;
     if(c->pkt_filter_cb || (path->path_flag & XQC_PATH_FLAG_SOCKET_ERROR)
-        || xqc_timer_is_set(&ctl->path_timer_manager,XQC_TIMER_NAT_REBINDING))s.priority_pending=1;
+        || xqc_timer_is_set(&ctl->path_timer_manager,XQC_TIMER_NAT_REBINDING))s.priority_pending|=AR_PRIORITY_PATH_STATE;
     for(unsigned i=0;i<XQC_MAX_PATHS_COUNT;i++)if(c->arrival->paths[i].used && c->arrival->paths[i].path_id==path->path_id)
         s.socket_blocked=c->arrival->paths[i].socket_blocked;
-    for(unsigned i=XQC_SEND_TYPE_NORMAL+1;i<XQC_SEND_TYPE_N;i++)if(!xqc_list_empty(&path->path_schedule_buf[i]))s.priority_pending=1;
-    if(!xqc_list_empty(&c->conn_send_queue->sndq_lost_packets) || !xqc_list_empty(&c->conn_send_queue->sndq_pto_probe_packets))s.priority_pending=1;
+    for(unsigned i=XQC_SEND_TYPE_NORMAL+1;i<XQC_SEND_TYPE_N;i++)if(!xqc_list_empty(&path->path_schedule_buf[i]))s.priority_pending|=AR_PRIORITY_QUEUE;
+    if(!xqc_list_empty(&c->conn_send_queue->sndq_lost_packets))s.priority_pending|=AR_PRIORITY_RETRANS;
+    if(!xqc_list_empty(&c->conn_send_queue->sndq_pto_probe_packets))s.priority_pending|=AR_PRIORITY_PROBE;
     xqc_arrival_history_t empty={0},*h=history(c->arrival,path->path_id);
     return xqc_arrival_predict(&c->arrival->config,h?h:&empty,&s);
 }
@@ -331,7 +484,7 @@ static const char *number(char *b,size_t size,uint64_t value,int known)
 static void prediction_json(char *b,size_t len,const xqc_arrival_prediction_t *p)
 {
     const xqc_arrival_snapshot_t *s=&p->snapshot;
-    char n[12][32];
+    char n[13][32];
     int rate_known=p->r_hat>0,ack_known=p->ack_gap>0;
     uint64_t pacing_remaining=s->pacing_expire_us>s->now_us?s->pacing_expire_us-s->now_us:0;
     snprintf(b,len,"{\"path_id\":%"PRIu64",\"snapshot_us\":%"PRIu64",\"C\":%"PRIu64",\"I\":%"PRIu64",\"Z\":%"PRIu64",\"L\":%"PRIu64","
@@ -340,7 +493,7 @@ static void prediction_json(char *b,size_t len,const xqc_arrival_prediction_t *p
       "\"pacing_on\":%s,\"pacing_timer_remaining_us\":%"PRIu64",\"max_burst\":%"PRIu64",\"packet_quantum\":%u,"
       "\"block_reason\":%d,\"rate_count\":%u,\"rate_age_us\":%s,\"rate_span_us\":%s,\"full_bw\":%s,"
       "\"ack_count\":%u,\"last_ACK_age_us\":%s,\"g_us\":%s,\"b_B\":%s,"
-      "\"valid\":%s,\"invalid_reason\":\"%s\",\"W_hat_us\":%s,\"packet_service_us\":%s,"
+      "\"valid\":%s,\"invalid_reason\":\"%s\",\"admit_us\":%s,\"W_hat_us\":%s,\"packet_service_us\":%s,"
       "\"network_delay_proxy_us\":%s,\"arrival_cost_us\":%s,\"next_useful_event_us\":%s,\"simulated_events\":%u}",
       s->path_id,s->now_us,s->C,s->I,s->Z,s->L,s->raw_bw,
       number(n[0],32,p->r_hat,rate_known),s->pacing_Bps,number(n[1],32,s->srtt_us,s->srtt_us>0),
@@ -349,7 +502,7 @@ static void prediction_json(char *b,size_t len,const xqc_arrival_prediction_t *p
       p->rate_count,number(n[2],32,p->rate_age,p->rate_metadata_known),number(n[3],32,p->rate_span,p->rate_metadata_known),
       s->bbr_full?"true":"false",p->ack_count,number(n[4],32,p->ack_age,p->ack_age_known),
       number(n[5],32,p->ack_gap,ack_known),number(n[6],32,p->ack_bytes,p->ack_bytes>0),p->valid?"true":"false",
-      xqc_arrival_invalid_name(p->reason),number(n[7],32,p->W_us,p->valid),
+      xqc_arrival_invalid_name(p->reason),number(n[12],32,p->admit_us,p->admitted),number(n[7],32,p->W_us,p->valid),
       number(n[8],32,p->service_us,p->service_known),number(n[9],32,p->network_us,s->srtt_us>0),
       number(n[10],32,p->cost_us,p->valid),number(n[11],32,p->next_event_us,p->next_event_us>0),p->events);
 }
@@ -369,6 +522,7 @@ int xqc_arrival_set_mode(xqc_engine_t *e,const xqc_cid_t *cid,unsigned mode)
     xqc_connection_t *c=e&&cid?xqc_engine_conns_hash_find(e,cid,'s'):NULL;
     if(!c || !c->arrival || mode>XQC_ARRIVAL_ENFORCE)return -1;
     xqc_arrival_t *a=c->arrival;
+    if (a->q1_us && mode != XQC_ARRIVAL_OFF) return -1;
     if(mode!=a->config.mode) {
         uint64_t now=xqc_monotonic_timestamp();
         for(unsigned i=0;i<16;i++)if(a->waits[i].used)finish(c,&a->waits[i],"mode_changed",now,UINT64_MAX,0,1);
@@ -404,11 +558,18 @@ int xqc_arrival_fallback(xqc_connection_t *c,xqc_packet_out_t *p,xqc_path_ctx_t 
     xqc_arrival_prediction_t pp=predict(c,P,p,now),sp=predict(c,S,p,now);
     a->calls+=2;a->events+=pp.events+sp.events;a->cpu_us+=xqc_monotonic_timestamp()-before;
     if(pp.valid && sp.valid)a->pairs++;
-    if (!pp.valid) {
-        a->invalid[pp.reason]++;
-    }
-    if (!sp.valid) {
-        a->invalid[sp.reason]++;
+    const xqc_arrival_prediction_t *predictions[] = {&pp, &sp};
+    for (unsigned i = 0; i < 2; i++) {
+        const xqc_arrival_prediction_t *prediction = predictions[i];
+        if (prediction->valid) continue;
+        a->invalid[prediction->reason]++;
+        if (prediction->reason != AR_PRIORITY) continue;
+        int priority = prediction->snapshot.priority_pending;
+        a->priority_recovery += (priority & AR_PRIORITY_RECOVERY) != 0;
+        a->priority_path += (priority & AR_PRIORITY_PATH_STATE) != 0;
+        a->priority_queue += (priority & AR_PRIORITY_QUEUE) != 0;
+        a->priority_retrans += (priority & AR_PRIORITY_RETRANS) != 0;
+        a->priority_probe += (priority & AR_PRIORITY_PROBE) != 0;
     }
     uint64_t left=stream->arrival->spent_us>=a->config.max_defer_stream_us?0:a->config.max_defer_stream_us-stream->arrival->spent_us;
     uint64_t episode=w?w->deadline-now:a->config.max_defer_episode_us,margin;int64_t gain;
@@ -493,6 +654,7 @@ int xqc_arrival_skip(xqc_connection_t *c,xqc_packet_out_t *p,uint64_t now)
 void xqc_arrival_queued(xqc_connection_t *c,xqc_packet_out_t *p,xqc_path_ctx_t *path,uint64_t now)
 {
     xqc_arrival_t *a=c->arrival;if(!a)return;
+    if (a->q1_uid && a->q1_uid == p->po_arrival_uid) q1_finish_pause(a, now);
     int own=0;
     if(a->urgent==p)a->restart_scan=1;
     for(unsigned i=0;i<16;i++)if(a->waits[i].used && a->waits[i].packet_uid==p->po_arrival_uid) {
@@ -574,7 +736,19 @@ int xqc_arrival_scan_cut(xqc_connection_t *c,xqc_list_head_t *head,xqc_list_head
 void xqc_arrival_socket_result(xqc_connection_t *c,xqc_path_ctx_t *path,xqc_packet_out_t *p,
     int64_t result,uint64_t expected,uint64_t now,int batch)
 {
-    xqc_arrival_t *a=c->arrival;if(!a || !a->config.mode)return;
+    xqc_arrival_t *a=c->arrival;
+    if (!a) return;
+    if (a->q1_us && a->q1_paused
+        && (a->q1_paths[0] == path->path_id || a->q1_paths[1] == path->path_id))
+    {
+        unsigned bit = a->q1_paths[0] == path->path_id ? 1U : 2U;
+        if (result > 0 && (uint64_t)result == expected) {
+            a->q1_progress |= bit;
+        } else {
+            a->q1_progress &= ~bit;
+        }
+    }
+    if (!a->config.mode) return;
     history(a,path->path_id);
     arrival_path_t *state=NULL;
     for(unsigned i=0;i<XQC_MAX_PATHS_COUNT;i++)if(a->paths[i].used && a->paths[i].path_id==path->path_id)state=&a->paths[i];
@@ -623,7 +797,7 @@ int xqc_arrival_register_get(xqc_engine_t *e,const xqc_cid_t *cid,uint64_t id,co
     uint32_t index,uint64_t offset,uint64_t length)
 {
     xqc_connection_t *c=e&&cid?xqc_engine_conns_hash_find(e,cid,'s'):NULL;
-    if(!c || !c->arrival || !c->arrival->config.mode || !length)return 0;
+    if(!c || !c->arrival || (!c->arrival->config.mode && !c->arrival->q1_us) || !length)return 0;
     xqc_stream_t *s=getstream(c,id);if(!s)return -1;
     if(s->arrival)return -1;
     s->arrival=xqc_calloc(1,sizeof(*s->arrival));if(!s->arrival)return -1;

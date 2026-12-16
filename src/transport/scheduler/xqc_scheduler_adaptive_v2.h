@@ -17,6 +17,13 @@ typedef struct xqc_arrival_stream_s {
 typedef struct xqc_arrival_s xqc_arrival_t;
 void xqc_arrival_conn_init(xqc_connection_t *);
 void xqc_arrival_conn_close(xqc_connection_t *);
+enum { XQC_Q1_ALLOW = 1, XQC_Q1_TOP_UP = 2, XQC_Q1_UNAVAILABLE = 4 };
+int xqc_adaptive_q1_eligible(xqc_connection_t *, xqc_packet_out_t *, size_t, int);
+unsigned xqc_adaptive_q1_allow(xqc_connection_t *, xqc_path_ctx_t *, uint64_t);
+void xqc_adaptive_q1_pause(xqc_connection_t *, xqc_packet_out_t *, xqc_path_ctx_t *,
+    xqc_path_ctx_t *, int, xqc_usec_t);
+void xqc_adaptive_q1_scan(xqc_connection_t *, xqc_list_head_t *, xqc_usec_t);
+xqc_usec_t xqc_adaptive_q1_wakeup(xqc_connection_t *, xqc_usec_t);
 void xqc_arrival_stream_close(xqc_connection_t *, uint64_t);
 void xqc_arrival_frame_written(xqc_stream_t *, xqc_packet_out_t *, size_t);
 void xqc_arrival_priority_promote(xqc_connection_t *, xqc_packet_out_t *, xqc_list_head_t *);

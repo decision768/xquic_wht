@@ -50,7 +50,8 @@ def main():
 
     selections = {
         "src/transport/scheduler/xqc_scheduler_common.c": [
-            "xqc_scheduler_classify_cwnd_block", "xqc_scheduler_get_cwnd", "xqc_scheduler_evaluate_path"],
+            "xqc_scheduler_classify_cwnd_block", "xqc_scheduler_get_cwnd",
+            "xqc_scheduler_evaluate_path", "xqc_scheduler_path_eligible"],
         "src/transport/xqc_send_ctl.c": ["xqc_send_ctl_calc_effective_cwnd", "xqc_get_pn_ctl", "xqc_send_ctl_decrease_inflight",
             "xqc_send_ctl_diag_record_sample", "xqc_send_ctl_latest_rtt_tracking", "xqc_send_ctl_update_rtt"],
         "src/transport/xqc_observer.c": ["observer_now", "observer_conn", "observer_stream", "observer_aggregate", "xqc_observer_body", "xqc_observer_on_packet_sent", "observer_path_metrics"],

@@ -2261,21 +2261,22 @@ def start_server_quiet(
         f"cd -- {q(args.server_dir)} || exit 90; "
         f"mkdir -p {q(state_dir)} || exit 91; "
         f"chmod 700 {q(state_dir)} || exit 92; "
-        + (f"mkdir -p {q(arrival_benchmark.directory(state_dir))} || exit 92; " if scheduler == "adaptive-v2" else "")
+        + (f"mkdir -p {q(arrival_benchmark.directory(state_dir))} || exit 92; " if scheduler in arrival_benchmark.ARRIVAL_SCHEDULERS else "")
         +
         "if ss -H -lunp 2>/dev/null "
         f"| grep -Eq {q(port_pattern)}; then "
         "printf '__MINI_SERVER_PORT_IN_USE__\\n' >&2; exit 93; fi; "
         f"MINI_API_BENCH_SESSION={q(session_token)} "
-        f"nohup {q(args.server_executable)} "
+        + arrival_benchmark.server_environment(args, scheduler)
+        + f"nohup {q(args.server_executable)} "
         f"--bind {q(args.server_bind)} "
         f"--port {int(args.quic_port)} "
         "--cert \"$PWD/server.crt\" --key \"$PWD/server.key\" --root \"$PWD\" "
         f"--accept-timeout-ms {int(args.accept_timeout_ms)} "
         f"--serve-timeout-ms {int(args.serve_timeout_ms)} "
         f"--max-connections {int(max_connections)} "
-        f"--scheduler {q(scheduler)} "
-        + " ".join(q(item) for item in warmup_observability.arguments(args, scheduler)) + " "
+        f"--scheduler {q(arrival_benchmark.resolved_scheduler(scheduler))} "
+        + " ".join(q(item) for item in warmup_observability.arguments(args, arrival_benchmark.resolved_scheduler(scheduler))) + " "
         + arrival_benchmark.server_arguments(args, scheduler, state_dir)
         + (observe(args, "server_arguments") or "")
         + f"> {q(startup_file)} 2> {q(startup_error_file)} < /dev/null & "
@@ -2324,15 +2325,15 @@ def start_server_quiet(
                 )
                 if match is not None:
                     actual_scheduler = match.group(1)
-                    if scheduler == "adaptive-v2":
-                        expected_mode = arrival_benchmark.configuration(args)["mode"]
+                    if scheduler in arrival_benchmark.ARRIVAL_SCHEDULERS:
+                        expected_mode = arrival_benchmark.server_mode(args, scheduler)
                         if f"adaptive_arrival scheduler=adaptive-v2 mode={expected_mode} " not in startup.output:
                             raise RuntimeError("adaptive-v2 mode was not confirmed in server startup")
-                    if actual_scheduler != scheduler:
+                    if actual_scheduler != arrival_benchmark.resolved_scheduler(scheduler):
                         raise RuntimeError(
                             f"服务端算法不匹配：计划={scheduler}，启动输出={actual_scheduler}"
                         )
-                    expected_warmup = warmup_observability.configuration(args, scheduler)["adaptive_warmup_us"]
+                    expected_warmup = warmup_observability.configuration(args, actual_scheduler)["adaptive_warmup_us"]
                     if expected_warmup is not None:
                         actual_warmup = re.search(r"^adaptive_warmup mode=fixed_duration configured_us=(\d+)[ \t]*\r?$",
                                                   startup.output, re.MULTILINE)
@@ -2340,14 +2341,16 @@ def start_server_quiet(
                             raise RuntimeError(f"服务端预热参数未确认或不匹配：计划={expected_warmup} us；拒绝开始传输")
                         args._server_warmup_confirmed_us = int(actual_warmup.group(1))
                     args._arrival_server_build = {}
-                    if scheduler == "adaptive-v2":
+                    if scheduler in arrival_benchmark.ARRIVAL_SCHEDULERS:
                         source = re.search(r"^source_build_id=(\S+)$", startup.output, re.MULTILINE)
                         digest = server.run(f"sha256sum -- /proc/{pid}/exe", timeout_s=5)
                         tokens = digest.output.split()
                         if not source or digest.exit_code or digest.timed_out or digest.truncated or not tokens or len(tokens[0]) != 64:
                             raise RuntimeError("Cannot confirm adaptive-v2 source/build identity")
                         args._arrival_server_build = dict(source_build_id=source.group(1), binary_sha256=tokens[0],
-                            adaptive_arrival_mode=expected_mode, resolved_scheduler=scheduler)
+                            adaptive_arrival_mode=expected_mode, resolved_scheduler=actual_scheduler, scheduler_variant=scheduler)
+                        if scheduler == arrival_benchmark.Q1_SCHEDULER:
+                            args._arrival_server_build["expected_q1_queue_us"] = arrival_benchmark.configuration(args)["q1_queue_us"]
                     LOG.info(
                         "云端API服务端已就绪: pid=%s udp=%s scheduler=%s max_connections=%s",
                         pid, args.quic_port, scheduler_log_label(actual_scheduler, expected_warmup), max_connections,
@@ -3358,7 +3361,7 @@ def write_aggregation_summary(
 SUPPORTED_SCHEDULERS = (
     "default", "minrtt", "original_minrtt", "backup", "balanced", "rap", "act", "bandwidth",
     "fastprobe", "fastprobe5", "fastprobe10", "fastprobe20", "fastonly", "adaptive", "adaptive-v2", "peekaboo",
-    "blest", "ecf",
+    "blest", "ecf", "adaptive-q1",
 )
 SUPPORTED_CC = ("default", "cubic", "bbr")
 
@@ -3413,6 +3416,12 @@ def build_test_plan(args) -> List[TestCase]:
     arrival_mode = arrival_benchmark.configuration(args)["mode"]  # validate before opening SSH or starting a server
     directions = ("get", "post") if args.direction == "both" else (args.direction,)
     profiles = list(args.schedulers) if args.schedulers else ["legacy"]
+    if (arrival_benchmark.Q1_SCHEDULER in profiles
+            or getattr(args, "scheduler", None) == arrival_benchmark.Q1_SCHEDULER):
+        if directions != ("get",) or "agg" not in args.order:
+            raise ValueError("adaptive-q1 requires aggregate GET")
+    elif getattr(args, "adaptive_q1_us", None) is not None:
+        raise ValueError("--adaptive-q1-us requires --scheduler adaptive-q1 or inclusion in --schedulers")
     single_link_order = [mode for mode in args.order if mode != "agg"]
     plan: List[TestCase] = []
     for phase, cycles in (("warmup", args.warmup_cycles), ("measured", args.iterations)):
@@ -3749,7 +3758,8 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
         last_logged_sweep_round = None
         for case in plan:
             args.adaptive_warmup_seconds = getattr(case, "adaptive_warmup_seconds", None) or requested_warmup
-            server_warmup = warmup_observability.configuration(args, case.server_scheduler)["adaptive_warmup_seconds"]
+            server_warmup = warmup_observability.configuration(
+                args, arrival_benchmark.resolved_scheduler(case.server_scheduler))["adaptive_warmup_seconds"]
             round_index, direction, mode = case.round, case.direction, case.mode
             if direction == "get":
                 _, get_expected_size, get_expected_sha = get_sources[case.remote_path]
@@ -3785,7 +3795,8 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
             if server_started and (current_server_scheduler, current_server_warmup) != (case.server_scheduler, server_warmup):
                 if not stop_server(server, server_pid, args.server_executable, remote_pidfile, session):
                     raise RuntimeError("无法确认原服务端已停止，拒绝切换算法或开始传输")
-                arrival_benchmark.collect(server, remote_state_dir, log_root)
+                arrival_benchmark.collect(server, remote_state_dir, log_root,
+                    expected_q1=getattr(args, "_arrival_server_build", {}).get("expected_q1_queue_us"))
                 observe(args, "archive_server_log", remote_state_dir)
                 observe(args, "collect")
                 server_started = False
@@ -3820,7 +3831,7 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
             last_end = ""
             get_count = args.get_repeat if direction == "get" else 1
             case_info = case_metadata(case, session)
-            case_info.update(warmup_observability.configuration(args, case.scheduler))
+            case_info.update(warmup_observability.configuration(args, arrival_benchmark.resolved_scheduler(case.scheduler)))
             position_suffix = f"-{case.baseline_position}" if case.baseline_position else ""
 
             for attempt in range(1, args.retries + 2):
@@ -4291,7 +4302,9 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                     return server_stop_confirmed
                 cleanup_step("停止API服务端", stop_current_server)
             if server_stop_confirmed:
-                cleanup_step("Archive adaptive arrival events", lambda: arrival_benchmark.collect(server, remote_state_dir, log_root))
+                cleanup_step("Archive adaptive arrival events", lambda: arrival_benchmark.collect(
+                    server, remote_state_dir, log_root,
+                    expected_q1=getattr(args, "_arrival_server_build", {}).get("expected_q1_queue_us")))
             cleanup_step("归档服务端日志", lambda: observe(args, "archive_server_log", remote_state_dir))
             cleanup_step("导出观测结果", lambda: observe(args, "finish"))
             # Retry independently even if finish/export or an earlier cleanup

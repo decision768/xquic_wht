@@ -182,8 +182,10 @@ static void setup(unsigned mode,int old)
         if(conn.arrival && mode) {
             xqc_arrival_history_t *h=history(conn.arrival,paths[i].path_id);
             for(unsigned j=0;j<8;j++) {
-                xqc_arrival_history_ack(h,&conn.arrival->config,700000+j*40000,2000);
-                xqc_arrival_history_rate(h,&conn.arrival->config,700000+j*40000,100000,40000,0,2);
+                uint64_t spacing = ctls[i].ctl_srtt / 6;
+                uint64_t t = clock_now - (8 - j) * spacing;
+                xqc_arrival_history_ack(h,&conn.arrival->config,t,2000);
+                xqc_arrival_history_rate(h,&conn.arrival->config,t,100000,spacing,ctls[i].ctl_srtt,0,2);
             }
             /* A second ACK history with 3 ms forecast, independent of rate span. */
             h->na=0;
@@ -446,6 +448,55 @@ int main(void)
     setup(XQC_ARRIVAL_ENFORCE,0);packet(&p,0);cc.xqc_cong_ctl_init_bbr=test_other_cc;
     assert(!decide(&p) && conn.arrival->invalid[AR_CC_UNSUPPORTED]==2);
     puts("PASS T07: a BBR-like callback does not silently enable an unsupported CC model");teardown();
+    setup(XQC_ARRIVAL_OFF,0);
+    conn.arrival->q1_us = 10000;
+    config_event(conn.arrival);
+    assert(xqc_arrival_set_mode(&engine,&conn.scid_set.user_scid,XQC_ARRIVAL_ENFORCE) == -1);
+    assert(!xqc_arrival_register_get(&engine,&conn.scid_set.user_scid,0,"q1",0,0,1000));
+    packet(&p,0);
+    test_window = 50000;
+    ctls[0].ctl_bytes_in_flight = 0;
+    ctls[0].ctl_pacing.pacing_on = ctls[1].ctl_pacing.pacing_on = 1;
+    ctls[1].ctl_pacing.bytes_budget = 12000;
+    paths[0].path_schedule_bytes = 9000;
+    assert(xqc_adaptive_q1_allow(&conn,&paths[0],1000) == XQC_Q1_ALLOW);
+    paths[0].path_schedule_bytes++;
+    assert(xqc_adaptive_q1_allow(&conn,&paths[0],1000) == 0);
+    paths[1].path_schedule_bytes = 12000;
+    assert(cb.xqc_scheduler_get_path(&adaptive,&conn,&p,1,0,&blocked) == &paths[1]);
+    paths[1].path_schedule_bytes = 13000;
+    xqc_list_add_tail(&p.po_list,&queue.sndq_send_packets);
+    pass();
+    assert(conn.arrival->q1_paused && !xqc_arrival_is_defer(&conn,&p));
+    assert(queue.sndq_send_packets.next == &p.po_list && xqc_conn_next_wakeup_time(&conn) == 0);
+
+    paths[0].path_schedule_bytes = 8000;
+    xqc_arrival_socket_result(&conn,&paths[0],&p,-XQC_EAGAIN,1000,clock_now,0);
+    assert(xqc_conn_next_wakeup_time(&conn) == 0);
+    xqc_arrival_socket_result(&conn,&paths[0],&p,1000,1000,clock_now,0);
+    ctls[0].path_timer_manager.timer[XQC_TIMER_PACING].timer_is_set = 1;
+    ctls[0].path_timer_manager.timer[XQC_TIMER_PACING].expire_time = clock_now+500;
+    assert(xqc_conn_next_wakeup_time(&conn) == clock_now+500);
+    ctls[0].path_timer_manager.timer[XQC_TIMER_PACING].timer_is_set = 0;
+    assert(xqc_conn_next_wakeup_time(&conn) == clock_now+1000);
+    clock_now += 1000;
+    pass();
+    assert(!conn.arrival->q1_paused && conn.arrival->q1_pause_us == 1000);
+    assert(p.po_path_id == paths[0].path_id && xqc_conn_next_wakeup_time(&conn) == 0);
+
+    packet(&second,0);
+    ctls[0].ctl_bytes_in_flight = test_window;
+    paths[1].path_schedule_bytes = 22000;
+    xqc_list_add_tail(&second.po_list,&queue.sndq_send_packets);
+    pass();
+    assert(conn.arrival->q1_paused && !conn.arrival->q1_top_up);
+    paths[1].path_schedule_bytes = 21000;
+    xqc_arrival_socket_result(&conn,&paths[1],NULL,1,1,clock_now,1);
+    assert(xqc_conn_next_wakeup_time(&conn) == clock_now+1000);
+    xqc_arrival_path_reset(&conn,paths[1].path_id);
+    assert(xqc_conn_next_wakeup_time(&conn) == 0);
+    puts("PASS Q1: queue boundary, secondary top-up, blocked socket, pacing and path reset");
+    teardown();
     setup(XQC_ARRIVAL_ENFORCE,0);test_window=1000000;
     many=calloc(700,sizeof(*many));assert(many);
     for(unsigned i=0;i<700;i++){packet(&many[i],0);many[i].po_stream_frames[0].ps_offset=950*i;xqc_list_add_tail(&many[i].po_list,&queue.sndq_send_packets);}

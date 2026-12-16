@@ -78,13 +78,38 @@ const char *xqc_arrival_invalid_name(unsigned r)
     return r<AR_REASON_COUNT ? names[r] : "UNKNOWN";
 }
 void xqc_arrival_history_rate(xqc_arrival_history_t *h, const xqc_arrival_config_t *c,
-    uint64_t t, uint64_t r, uint64_t interval, int limited, unsigned phase)
+    uint64_t t, uint64_t r, uint64_t interval, uint64_t srtt_us, int limited, unsigned phase)
 {
-    if (!r || !interval || limited) return;
-    if (h->nr && h->rates[h->nr-1].seq==h->ack_seq) return;
-    unsigned cap=c->rate_sample_capacity;
-    if (h->nr==cap) { memmove(h->rates,h->rates+1,(cap-1)*sizeof(h->rates[0])); h->nr--; }
-    h->rates[h->nr++]=(xqc_arrival_rate_t){t,r,interval,h->ack_seq,phase};
+    unsigned cap = c->rate_sample_capacity;
+    if (!r || !interval || !srtt_us || limited || !cap || cap > XQC_ARRIVAL_CAP) return;
+    if (h->nr && h->rates[h->nr - 1].seq == h->ack_seq) return;
+
+    uint64_t previous_srtt = h->bucket_srtt_us;
+    uint64_t difference = srtt_us > previous_srtt ? srtt_us - previous_srtt
+                                                   : previous_srtt - srtt_us;
+    if (!h->bucket_width_us || difference > previous_srtt / 4
+        || (h->nr && t < h->rates[h->nr - 1].time_us))
+    {
+        h->nr = 0;
+        h->bucket_srtt_us = srtt_us;
+        uint64_t half = srtt_us / 2;
+        uint64_t span = srtt_us > UINT64_MAX - half ? UINT64_MAX : srtt_us + half;
+        h->bucket_width_us = span / cap + (span % cap != 0);
+    }
+
+    uint64_t bucket = t / h->bucket_width_us;
+    unsigned expired = 0;
+    while (expired < h->nr && bucket - h->rates[expired].time_us / h->bucket_width_us >= cap) {
+        expired++;
+    }
+    if (expired) {
+        h->nr -= expired;
+        memmove(h->rates, h->rates + expired, h->nr * sizeof(h->rates[0]));
+    }
+    if (h->nr && h->rates[h->nr - 1].time_us / h->bucket_width_us == bucket) {
+        h->nr--;
+    }
+    h->rates[h->nr++] = (xqc_arrival_rate_t){t, r, interval, h->ack_seq, phase};
 }
 void xqc_arrival_history_ack(xqc_arrival_history_t *h, const xqc_arrival_config_t *c,
     uint64_t t, uint64_t freed)
@@ -150,8 +175,9 @@ xqc_arrival_prediction_t xqc_arrival_predict(const xqc_arrival_config_t *c,
     if (s->L>s->C) FAIL(AR_ACK_HORIZON_UNSUPPORTED);
     uint64_t t=s->now_us, I=s->I, Z=s->Z, reclaim=s->I, budget=s->budget;
     uint64_t pending=s->pending, last=s->last_sent_us, timer=s->pacing_expire_us;
-    uint64_t next_ack=0; int admitted=occupied<=s->C-s->L;
-    if (!admitted) {
+    uint64_t next_ack=0;
+    p.admitted=occupied<=s->C-s->L;
+    if (!p.admitted) {
         if (h->na<c->min_ack_batches) FAIL(AR_ACK_SAMPLES);
         unsigned n=0;
         for(unsigned i=1;i<h->na;i++) {
@@ -190,10 +216,13 @@ xqc_arrival_prediction_t xqc_arrival_predict(const xqc_arrival_config_t *c,
             budget=calc>minimum?calc:minimum; pending=0; last=t; timer=0;
         }
         if (!add(I,Z,&occupied)) FAIL(AR_OVERFLOW);
-        if (!admitted && occupied<=s->C-s->L) admitted=1;
+        if (!p.admitted && occupied<=s->C-s->L) {
+            p.admitted=1;
+            p.admit_us=t-s->now_us;
+        }
         uint64_t bytes=Z ? (Z<s->packet_quantum?Z:s->packet_quantum) : s->L;
         int window_ok=I<=s->C && bytes<=s->C-I;
-        if ((Z || admitted) && window_ok) {
+        if ((Z || p.admitted) && window_ok) {
             if (s->pacing_on && !timer && budget<bytes) {
                 uint64_t delay;
                 if (!muldiv(bytes-budget,1000000,s->pacing_Bps,0,&delay)) FAIL(AR_OVERFLOW);
@@ -214,10 +243,23 @@ xqc_arrival_prediction_t xqc_arrival_predict(const xqc_arrival_config_t *c,
                     if (!last || calc>s->max_burst) calc=s->max_burst;
                     budget=calc>bytes?calc-bytes:0; last=t;
                 }
-                I+=bytes; Z-=bytes; continue; /* I+Z conserved; no new ACKs invented. */
+                I+=bytes;
+                Z-=bytes;
+                /* Packets after the first send share t and consume raw pacing budget. */
+                uint64_t room = s->C - I;
+                if (s->pacing_on) {
+                    room = room < budget ? room : budget;
+                }
+                uint64_t whole_bytes = Z - Z % s->packet_quantum;
+                uint64_t window_bytes = room - room % s->packet_quantum;
+                uint64_t batch = whole_bytes < window_bytes ? whole_bytes : window_bytes;
+                I += batch;
+                Z -= batch;
+                if (s->pacing_on) budget -= batch;
+                continue;
             }
         }
-        if ((!admitted || !window_ok) && !reclaim) FAIL(AR_ACK_HORIZON_UNSUPPORTED);
+        if ((!p.admitted || !window_ok) && !reclaim) FAIL(AR_ACK_HORIZON_UNSUPPORTED);
         uint64_t next=UINT64_MAX;
         if (next_ack && reclaim && next_ack>t) next=next_ack;
         if (timer>t && timer<next) next=timer;
@@ -237,6 +279,6 @@ int xqc_arrival_compare(const xqc_arrival_config_t *c,const xqc_arrival_predicti
     if (m>(double)*margin) *margin=(uint64_t)m;
     if (!p->valid || !s->valid || p->cost_us>INT64_MAX || s->cost_us>INT64_MAX) return 0;
     *gain=(int64_t)s->cost_us-(int64_t)p->cost_us;
-    return p->W_us>0 && p->W_us<=episode && p->W_us<=stream
+    return p->admit_us>0 && p->admit_us<=episode && p->admit_us<=stream
         && *gain>0 && (uint64_t)*gain>*margin;
 }
