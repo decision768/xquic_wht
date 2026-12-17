@@ -3789,6 +3789,10 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
         observe(args, "start")
         last_logged_sweep_round = None
         for case in plan:
+            if getattr(args, "resolve_case", None):
+                case = args.resolve_case(log_root, args, case, records)
+                if case is None:
+                    continue
             args.adaptive_warmup_seconds = getattr(case, "adaptive_warmup_seconds", None) or requested_warmup
             server_warmup = warmup_observability.configuration(args, case.server_scheduler)["adaptive_warmup_seconds"]
             ca_config = (warmup_observability.ca_configuration(args, case)
@@ -4287,6 +4291,8 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
             record["observation"] = observation_result
             records.append(record)
             append_json_record(log_root / "results.jsonl", record)
+            if case.mode == "agg" and getattr(args, "write_cost_progress", None):
+                args.write_cost_progress(log_root, session, args, plan, records, started_cases)
             if observation_result["status"] not in ("OK", "DISABLED"):
                 raise RuntimeError("当前业务结果已保存，P0观测验收失败，停止后续测试："
                                    + "; ".join(observation_result["errors"]))

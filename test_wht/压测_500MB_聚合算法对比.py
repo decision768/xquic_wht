@@ -137,15 +137,19 @@ def parse_args(argv=None):
     return args
 
 
-def build_test_plan(args):
+def build_test_plan(args, configurations=None, *, first_group=0):
     rng = random.Random(args.random_seed)
     plan, previous_order = [], None
     args.round_algorithm_orders = []
     for number in range(1, args.iterations + 1):
-        order = list(AGGREGATE_CONFIGURATIONS)
-        rng.shuffle(order)
-        while len(order) > 1 and order == previous_order:
-            rng.shuffle(order)
+        items = AGGREGATE_CONFIGURATIONS if configurations is None else configurations
+        while True:
+            first, rest = list(items[:first_group]), list(items[first_group:])
+            rng.shuffle(first)
+            rng.shuffle(rest)
+            order = first + rest
+            if order != previous_order or max(len(first), len(rest)) <= 1:
+                break
         previous_order = order
         args.round_algorithm_orders.append([item[0] for item in order])
         for position, (label, scheduler, milliseconds) in enumerate(order, 1):
@@ -158,7 +162,7 @@ def build_test_plan(args):
             plan.append(ComparisonTestCase(
                 **common, case_id=f"{block}_get_agg", block_id=block, profile=label, mode="agg",
                 scheduler=scheduler, client_scheduler="adaptive", server_scheduler=scheduler,
-                scheduler_label=label, remote_path=args.remote_path, file_bytes=FILE_BYTES,
+                scheduler_label=label, remote_path=args.remote_path, file_bytes=args.get_file_bytes_by_mode["agg"],
                 baseline_after=after, warmup_ms=milliseconds or 0,
                 adaptive_warmup_seconds=f"{milliseconds / 1000:.6f}" if milliseconds is not None else None,
             ))

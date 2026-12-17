@@ -498,6 +498,13 @@ class RoadtestObserver:
         tables, missing = self._summarize_attempts({attempt: entry}, {attempt})
         summary, = tables["transfer_observability_summary"]
         result = self._validate_attempt(summary, missing[attempt], success)
+        audit = getattr(self.args, "audit_transport", None)
+        if audit and entry.get("mode") == "agg":
+            result["transport_audit"] = audit(attempt, entry, *tables["_transport_input"])
+            if result["transport_audit"].get("configuration_error"):
+                result["status"] = "INVALID"
+                result["metrics_valid"] = False
+                result["errors"].append(result["transport_audit"]["configuration_error"])
         entry["observation"] = result
         self.save()
         if self.optional_collectors:
@@ -586,6 +593,8 @@ class RoadtestObserver:
                 if meta["local_path"].replace("\\", "/") in relative_paths
             },
         }
+        if getattr(self.args, "audit_transport", None):
+            return _summarize(self.root, current, paths, keep_transport=True), missing
         return _summarize(self.root, current, paths), missing
 
     @staticmethod
@@ -1204,7 +1213,7 @@ def _mapping_completed(earlier, later):
     return True
 
 
-def _summarize(root, manifest, paths):
+def _summarize(root, manifest, paths, *, keep_transport=False):
     records = []
     checkpoints = []
     health = [dict(status="PARTIAL", **r) if "status" not in r else dict(r)
@@ -1674,7 +1683,12 @@ def _summarize(root, manifest, paths):
         summary["integrity_errors"] = list(dict.fromkeys(integrity_errors))
         summary["integrity_valid"] = not integrity_errors
         tables["transfer_observability_summary"].append(summary)
-    return enrich_adaptive_observations(tables, records, manifest)
+    tables = enrich_adaptive_observations(tables, records, manifest)
+    if keep_transport:
+        # Reuse validated checkpoint and stream bindings without reopening raw segments.
+        tables["_transport_input"] = ([r for r in records if r.get("schema_family", "transport") == "transport"],
+                                      checkpoints)
+    return tables
 
 
 def export(root, artifacts=False):
