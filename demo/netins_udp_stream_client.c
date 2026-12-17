@@ -95,7 +95,7 @@ stream_demo_parse_scheduler(const char *name, int *out)
         {"fastprobe20", NETINS_UDP_SCHEDULER_FASTPROBE20},
         {"fastonly", NETINS_UDP_SCHEDULER_FASTONLY},
         {"adaptive", NETINS_UDP_SCHEDULER_ADAPTIVE},
-        {"adaptive-v2", NETINS_UDP_SCHEDULER_ADAPTIVE_V2},
+        {"adaptive-q2", NETINS_UDP_SCHEDULER_ADAPTIVE_Q2},
     };
     size_t i;
 

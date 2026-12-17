@@ -123,7 +123,7 @@ xqc_mini_svr_load_config_file(xqc_mini_svr_args_t *args, const char *path)
                 || strcmp(value, "fastprobe10") == 0
                 || strcmp(value, "fastprobe20") == 0
                 || strcmp(value, "fastonly") == 0
-                || strcmp(value, "adaptive-v2") == 0
+                || strcmp(value, "adaptive-q2") == 0
                 || strcmp(value, "adaptive") == 0) {
                 memset(args->quic_cfg.mp_sched, 0, sizeof(args->quic_cfg.mp_sched));
                 strncpy(args->quic_cfg.mp_sched, value, sizeof(args->quic_cfg.mp_sched) - 1);
@@ -563,7 +563,7 @@ xqc_mini_svr_resolve_sched_name(xqc_mini_svr_args_t *args)
         || strcmp(requested, "fastprobe10") == 0
         || strcmp(requested, "fastprobe20") == 0
         || strcmp(requested, "fastonly") == 0
-        || strcmp(requested, "adaptive-v2") == 0
+        || strcmp(requested, "adaptive-q2") == 0
         || strcmp(requested, "adaptive") == 0
         || strcmp(requested, "peekaboo") == 0
         || strcmp(requested, "blest") == 0
@@ -616,7 +616,7 @@ xqc_mini_svr_get_sched_cb(xqc_mini_svr_args_t *args)
     else if(strcmp(resolved, "fastonly") == 0){
         sched = xqc_fastonly_scheduler_cb;
     }
-    else if (strcmp(resolved, "adaptive-v2") == 0) {
+    else if (strcmp(resolved, "adaptive-q2") == 0) {
         sched = xqc_adaptive_v2_scheduler_cb;
     }
     else if(strcmp(resolved, "adaptive") == 0){

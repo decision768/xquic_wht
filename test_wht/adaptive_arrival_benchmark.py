@@ -8,7 +8,7 @@ from pathlib import Path
 
 DEFAULT_MODE = "enforce"
 Q1_SCHEDULER = "adaptive-q1"
-ARRIVAL_SCHEDULERS = (Q1_SCHEDULER, "adaptive-v2")
+ARRIVAL_SCHEDULERS = (Q1_SCHEDULER, "adaptive-q2")
 DEFAULT_Q1_US = 10000
 
 DEFAULTS = dict(predict_horizon_us=20000, max_defer_episode_us=5000,
@@ -22,7 +22,7 @@ def add_arguments(parser):
     parser.add_argument("--adaptive-q1-us", type=int, default=None,
                         help="Queue horizon in microseconds for adaptive-q1 (default: 10000)")
     parser.add_argument("--adaptive-arrival-mode", choices=("off", "shadow", "enforce"), default=DEFAULT_MODE,
-                        help="adaptive-v2 GET sender mode (default: enforce); off/shadow remain available")
+                        help="adaptive-q2 GET sender mode (default: enforce); off/shadow remain available")
     parser.add_argument("--adaptive-arrival-option", action="append", default=[], metavar="KEY=VALUE",
                         help="Override an arrival v1 field; repeat for multiple fields")
 
@@ -56,7 +56,7 @@ def configuration(args):
 
 
 def resolved_scheduler(scheduler):
-    return "adaptive-v2" if scheduler == Q1_SCHEDULER else scheduler
+    return "adaptive-q2" if scheduler == Q1_SCHEDULER else scheduler
 
 
 def server_environment(args, scheduler):
@@ -65,7 +65,7 @@ def server_environment(args, scheduler):
 
 
 def server_mode(args, scheduler):
-    return configuration(args)["mode"] if scheduler == "adaptive-v2" else "off"
+    return configuration(args)["mode"] if scheduler == "adaptive-q2" else "off"
 
 
 def directory(state_dir):

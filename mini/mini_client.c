@@ -1022,7 +1022,7 @@ xqc_mini_cli_get_sched_cb(xqc_mini_cli_args_t *args)
     else if (strcmp(args->quic_cfg.mp_sched, "fastprobe") == 0) {
         sched = xqc_fastprobe_scheduler_cb;
     }
-    else if (strcmp(args->quic_cfg.mp_sched, "adaptive-v2") == 0) {
+    else if (strcmp(args->quic_cfg.mp_sched, "adaptive-q2") == 0) {
         sched = xqc_adaptive_v2_scheduler_cb;
     }
     else if (strcmp(args->quic_cfg.mp_sched, "adaptive") == 0) {
@@ -2646,7 +2646,7 @@ xqc_mini_cli_load_config_file(xqc_mini_cli_args_t *args, const char *path)
                 || strcmp(value, "fastprobe10") == 0
                 || strcmp(value, "fastprobe20") == 0
                 || strcmp(value, "fastonly") == 0
-                || strcmp(value, "adaptive-v2") == 0
+                || strcmp(value, "adaptive-q2") == 0
                 || strcmp(value, "adaptive") == 0) {
                 memset(args->quic_cfg.mp_sched, 0, sizeof(args->quic_cfg.mp_sched));
                 strncpy(args->quic_cfg.mp_sched, value, sizeof(args->quic_cfg.mp_sched) - 1);
@@ -3787,7 +3787,7 @@ xqc_mini_cli_parse_cmd_args(xqc_mini_cli_args_t *args, int argc, char *argv[])
                 && strcmp(optarg, "fastprobe10") != 0
                 && strcmp(optarg, "fastprobe20") != 0
                 && strcmp(optarg, "fastonly") != 0
-                && strcmp(optarg, "adaptive-v2") != 0
+                && strcmp(optarg, "adaptive-q2") != 0
                 && strcmp(optarg, "adaptive") != 0) {
                 printf("[warn] unsupported scheduler %s, keep default %s\n",
                     optarg, args->quic_cfg.mp_sched);

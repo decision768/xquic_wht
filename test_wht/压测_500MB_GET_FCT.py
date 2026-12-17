@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GET 压测：聚合传500MiB，单链路基线传100MiB，每个QUIC连接只下载一份文件。
 
-沿用原“压测_1GB_GET_FCT.py”文件名；当前聚合文件大小为500MiB = 524,288,000字节。
+沿用原“压测_500MB_GET_FCT.py”文件名；当前聚合文件大小为500MiB = 524,288,000字节。
 云端预先创建聚合源文件：/root/test_xquic_server/upload/1-500MiB
 云端预先创建单链路源文件：/root/test_xquic_server/upload/1-100MiB
 板端程序目录：/oemdata/gx/xquic_file/
@@ -17,15 +17,15 @@
 下载文件每次尝试后清理，支持中断后的会话清理，避免累积500MiB文件。
 
 先在控制机检查计划（不连接SSH）：
-  python 压测_1GB_GET_FCT.py --iterations 1 --dry-run
+  python 压测_500MB_GET_FCT.py --iterations 1 --dry-run
 实际测试一轮：
-  python 压测_1GB_GET_FCT.py --iterations 1
+  python 压测_500MB_GET_FCT.py --iterations 1
 仅选一个聚合调度器：
-  python 压测_1GB_GET_FCT.py --scheduler original_minrtt --iterations 1
-adaptive-v2默认启用enforce模式：
-  python 压测_1GB_GET_FCT.py --scheduler adaptive-v2 --iterations 1
+  python 压测_500MB_GET_FCT.py --scheduler original_minrtt --iterations 1
+adaptive-q2默认启用enforce模式：
+  python 压测_500MB_GET_FCT.py --scheduler adaptive-q2 --iterations 1
 需要只观测、不执行等待策略时，显式切换shadow：
-  python 压测_1GB_GET_FCT.py --scheduler adaptive-v2 --adaptive-arrival-mode shadow --iterations 1
+  python 压测_500MB_GET_FCT.py --scheduler adaptive-q2 --adaptive-arrival-mode shadow --iterations 1
 
 依赖和辅助模块沿用同目录原脚本；实际运行依赖见 requirements-telemetry.txt。
 """
@@ -57,7 +57,7 @@ DEFAULT_OUTPUT_ROOT = str(Path(__file__).resolve().parent / "log_500MB_GET")
 
 # 沿用现有脚本的算法列表和500轮设置；试跑用 --iterations 1。
 # minrtt 等其他已注册算法可用 --scheduler/--schedulers 选择。
-DEFAULT_SCHEDULERS = ("adaptive", "adaptive-v2", "original_minrtt", "blest", "ecf")
+DEFAULT_SCHEDULERS = ("adaptive", "adaptive-q2", "original_minrtt", "blest", "ecf")
 DEFAULT_ITERATIONS = 500
 DEFAULT_CC = "bbr"
 DEFAULT_CLIENT_TIMEOUT_MS = 600000

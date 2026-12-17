@@ -5,6 +5,7 @@ import re
 
 EVENTS = {"warmup_start", "warmup_end", "primary_select", "primary_change",
           "role_change", "control_update", "path_state_change", "path_map"}
+ADAPTIVE_SCHEDULERS = ("adaptive", "adaptive-q1", "adaptive-q2", "adaptive-v2")
 SCORE_FIELDS = ("score", "score_est_bw_Bps", "delivery_ema_Bps", "capacity_ema_Bps",
                 "score_srtt_us", "score_min_srtt_us", "score_queue_ratio", "score_loss_proxy_pct")
 
@@ -26,7 +27,7 @@ def add_arguments(parser):
 
 def configuration(args, scheduler=None):
     value = getattr(args, "adaptive_warmup_seconds", None)
-    applicable = scheduler is None or scheduler in ("adaptive", "adaptive-v2")
+    applicable = scheduler is None or scheduler in ADAPTIVE_SCHEDULERS
     if value is None or not applicable:
         return dict(adaptive_warmup_seconds=None, adaptive_warmup_us=None,
                     warmup_mode="legacy_thresholds" if applicable else "not_applicable")
@@ -136,7 +137,7 @@ def enrich(tables, records, manifest):
             row["module"] = {"rmnet_data0": "5G1", "usb0": "5G2"}.get(interface, "UNKNOWN")
             row["mapping_basis"] = basis
             row["physical_interface_name"] = interface
-            if row.get("scheduler_name") in ("adaptive", "adaptive-v2"):
+            if row.get("scheduler_name") in ADAPTIVE_SCHEDULERS:
                 missing = [field for field in SCORE_FIELDS if row.get(field) is None]
                 row["adaptive_missing_fields"] = missing
                 row["adaptive_missing_reason"] = "legacy_log_or_unavailable_path_state" if missing else None
@@ -236,8 +237,8 @@ def enrich(tables, records, manifest):
             summary["adaptive_observation_missing"].append("body_period_hol_union_mismatch")
         if summary["get_fct_us"] is None and meta.get("direction") == "get":
             summary["adaptive_observation_missing"].append("get_fct_application_record")
-        adaptive_sender = meta.get("scheduler") in ("adaptive", "adaptive-v2") or any(
-            r.get("scheduler_name") in ("adaptive", "adaptive-v2") for r in sender_rows)
+        adaptive_sender = meta.get("scheduler") in ADAPTIVE_SCHEDULERS or any(
+            r.get("scheduler_name") in ADAPTIVE_SCHEDULERS for r in sender_rows)
         if adaptive_sender and meta.get("mode") == "agg":
             if not final:
                 summary["adaptive_observation_missing"].append("warmup_end_or_connection_state")

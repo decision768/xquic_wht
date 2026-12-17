@@ -756,7 +756,7 @@ xqc_observer_role(xqc_connection_t *conn, int valid, uint64_t primary,
         const char *scheduler_name = conn->scheduler_callback
             && conn->scheduler_callback->xqc_scheduler_get_path
                 == xqc_adaptive_v2_scheduler_cb.xqc_scheduler_get_path
-            ? "adaptive-v2" : "adaptive";
+            ? "adaptive-q2" : "adaptive";
         snprintf(body, sizeof(o->body_record),
             "\"scheduler_name\":\"%s\",\"role_epoch\":%"PRIu64",\"primary_valid\":%s,\"old_primary_path_id\":%s,"
             "\"primary_path_id\":%s,\"secondary_path_id\":%s,"

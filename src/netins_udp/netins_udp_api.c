@@ -292,8 +292,8 @@ netins_udp_scheduler_name(int scheduler)
         return "fastprobe";
     case NETINS_UDP_SCHEDULER_ADAPTIVE:
         return "adaptive";
-    case NETINS_UDP_SCHEDULER_ADAPTIVE_V2:
-        return "adaptive-v2";
+    case NETINS_UDP_SCHEDULER_ADAPTIVE_Q2:
+        return "adaptive-q2";
     case NETINS_UDP_SCHEDULER_FASTPROBE5:
         return "fastprobe5";
     case NETINS_UDP_SCHEDULER_FASTPROBE10:

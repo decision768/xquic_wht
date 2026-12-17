@@ -1,5 +1,4 @@
 """Validate the former 1GiB entry's 500MiB aggregate / 100MiB baseline GETs offline."""
-import argparse
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import csv
 import importlib.util
@@ -53,7 +52,7 @@ class FiveHundredMiBGet(unittest.TestCase):
             aggregates = [case for case in plan if case.mode == "agg"]
             baselines = [case for case in plan if case.mode != "agg"]
             self.assertEqual([case.scheduler for case in aggregates],
-                             ["adaptive", "adaptive-v2", "original_minrtt", "blest", "ecf"])
+                             ["adaptive", "adaptive-q2", "original_minrtt", "blest", "ecf"])
             self.assertEqual(len(baselines), 12)
             self.assertTrue(all(case.scheduler == case.server_scheduler == "original_minrtt"
                                 for case in baselines))
@@ -63,17 +62,17 @@ class FiveHundredMiBGet(unittest.TestCase):
         for mode in ("enforce", "off", "shadow"):
             for parse, engine in ((entry.parse_args, core), (old.parse_gx_args, old)):
                 with self.subTest(mode=mode, parse=parse.__name__):
-                    argv = ["--iterations", "1", "--schedulers", "adaptive,adaptive-v2"]
+                    argv = ["--iterations", "1", "--schedulers", "adaptive,adaptive-q2"]
                     if mode != "enforce":
                         argv += ["--adaptive-arrival-mode", mode]
                     args = parse(argv)
                     plan = engine.build_test_plan(args)
-                    treatment = next(c for c in plan if c.scheduler == "adaptive-v2")
+                    treatment = next(c for c in plan if c.scheduler == "adaptive-q2")
                     self.assertEqual((treatment.adaptive_arrival_mode, treatment.scheduler_label),
-                                     (mode, f"adaptive-v2({mode})"))
+                                     (mode, f"adaptive-q2({mode})"))
                     self.assertTrue(all(c.adaptive_arrival_mode == "off" for c in plan
-                                        if c.scheduler != "adaptive-v2"))
-                    command = engine.arrival_benchmark.server_arguments(args, "adaptive-v2", "/tmp/state")
+                                        if c.scheduler != "adaptive-q2"))
+                    command = engine.arrival_benchmark.server_arguments(args, "adaptive-q2", "/tmp/state")
                     self.assertIn(f"--adaptive-arrival-mode {mode} ", command)
                     self.assertNotIn("--adaptive-arrival-mode",
                                      engine.arrival_benchmark.server_arguments(args, "adaptive", "/tmp/state"))
@@ -218,7 +217,7 @@ class FiveHundredMiBGet(unittest.TestCase):
     def test_dry_run_has_one_file_and_no_ssh(self):
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()), \
                 patch.object(core.SSHRemote, "connect", side_effect=AssertionError("unexpected SSH")):
-            self.assertEqual(entry.main(["--iterations", "1", "--schedulers", "adaptive,original_minrtt,adaptive-v2",
+            self.assertEqual(entry.main(["--iterations", "1", "--schedulers", "adaptive,original_minrtt,adaptive-q2",
                 "--dry-run", "--output-root", folder]), 0)
             config_path = next(Path(folder).glob("*/experiment_config.json"))
             config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -248,7 +247,7 @@ class FiveHundredMiBGet(unittest.TestCase):
             self.assertEqual(config["measured_planned_get_bytes"],
                              3 * entry.FILE_BYTES + 8 * entry.SINGLE_LINK_FILE_BYTES)
             self.assertEqual(next(row["adaptive_arrival_mode"] for row in plan
-                                  if row["scheduler"] == "adaptive-v2"), "enforce")
+                                  if row["scheduler"] == "adaptive-q2"), "enforce")
 
     def run_fake_transfers(self, folder, include_fct, verify_sha256=False, wrong_baseline_size=False,
                            all_schedulers=False):

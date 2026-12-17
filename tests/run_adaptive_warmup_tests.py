@@ -92,7 +92,7 @@ int main(void)
 """
     if role == "server":
         source += """
-    char *v2[] = {"app", "--root", "/tmp", "--scheduler", "adaptive-v2", "--adaptive-warmup-seconds", "2"};
+    char *v2[] = {"app", "--root", "/tmp", "--scheduler", "adaptive-q2", "--adaptive-warmup-seconds", "2"};
     assert(parse_args(sizeof(v2)/sizeof(v2[0]), v2, &options) == 0);
     assert(options.adaptive_warmup_us == 2000000);
 """

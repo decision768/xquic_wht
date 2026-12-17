@@ -26,7 +26,7 @@ observer_spec.loader.exec_module(observer)
 class ArrivalTools(unittest.TestCase):
     def test_mode_and_labels(self):
         args = argparse.Namespace(adaptive_arrival_mode="shadow", adaptive_arrival_option=[],
-            direction="get", schedulers=["adaptive", "adaptive-v2"], order=["agg"],
+            direction="get", schedulers=["adaptive", "adaptive-q2"], order=["agg"],
             sequence="fixed", warmup_cycles=0, iterations=1, cc="bbr")
         source = ast.parse(next((ROOT / "test_wht").glob("*100MB_FCT.py")).read_text(encoding="utf-8"))
         wanted = {"TestCase", "build_test_plan", "balanced_algorithm_order"}
@@ -37,19 +37,19 @@ class ArrivalTools(unittest.TestCase):
             BASELINE_POSITIONS=("before", "after"), SINGLE_LINK_PROFILE="single_link", SINGLE_LINK_SCHEDULER="original_minrtt")
         exec(compile(selected, "benchmark-plan", "exec"), namespace)
         plan = namespace["build_test_plan"](args)
-        treatment = next(c for c in plan if c.scheduler == "adaptive-v2")
+        treatment = next(c for c in plan if c.scheduler == "adaptive-q2")
         self.assertEqual((treatment.adaptive_arrival_mode, treatment.scheduler_label),
-                         ("shadow", "adaptive-v2(shadow)"))
-        argv = shlex.split(bench.server_arguments(args, "adaptive-v2", "/tmp/state"))
+                         ("shadow", "adaptive-q2(shadow)"))
+        argv = shlex.split(bench.server_arguments(args, "adaptive-q2", "/tmp/state"))
         self.assertIn("--adaptive-arrival-mode", argv)
         self.assertEqual(argv[argv.index("--adaptive-arrival-mode")+1], "shadow")
         self.assertEqual(bench.server_arguments(args, "adaptive", "/tmp/state"), "")
         args.schedulers.append("adaptive-q1")
         q1 = next(c for c in namespace["build_test_plan"](args) if c.scheduler == "adaptive-q1")
         self.assertEqual((q1.adaptive_arrival_mode, q1.scheduler_label), ("off", "adaptive-q1"))
-        self.assertEqual(bench.resolved_scheduler(q1.server_scheduler), "adaptive-v2")
+        self.assertEqual(bench.resolved_scheduler(q1.server_scheduler), "adaptive-q2")
         self.assertEqual(bench.server_environment(args, "adaptive-q1"), "XQC_ADAPTIVE_Q1_US=10000 ")
-        self.assertEqual(bench.server_environment(args, "adaptive-v2"), "XQC_ADAPTIVE_Q1_US=0 ")
+        self.assertEqual(bench.server_environment(args, "adaptive-q2"), "XQC_ADAPTIVE_Q1_US=0 ")
         args.adaptive_q1_us = 5000
         self.assertEqual(bench.server_environment(args, "adaptive-q1"), "XQC_ADAPTIVE_Q1_US=5000 ")
         self.assertEqual(shlex.split(bench.server_arguments(args, "adaptive-q1", "/tmp/state"))[1], "off")
@@ -135,7 +135,7 @@ class ArrivalTools(unittest.TestCase):
                 paths.append(path)
             return observer._summarize(root, {"files": files}, paths)["path_windows"]
 
-        for scheduler, legacy in (("adaptive-v2", False), ("adaptive-v2", True), ("adaptive", True)):
+        for scheduler, legacy in (("adaptive-q2", False), ("adaptive-v2", True), ("adaptive-q1", False), ("adaptive", True)):
             with self.subTest(scheduler=scheduler, legacy=legacy), tempfile.TemporaryDirectory() as directory:
                 name = dict(scheduler_name=scheduler)
                 event_name = {} if legacy else name
@@ -154,7 +154,7 @@ class ArrivalTools(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             rows = summarize(Path(directory), {
                 "server": [
-                    sample("start", 100, 1, (10, 20), scheduler_name="adaptive-v2"),
+                    sample("start", 100, 1, (10, 20), scheduler_name="adaptive-q2"),
                     sample("role_change", 200, 2, (40, 30)),
                     sample("end", 300, 2, (50, 60), scheduler_name="adaptive"),
                 ],

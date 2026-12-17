@@ -102,7 +102,7 @@ DEFAULT_GET_CONFIRM_TIMEOUT_MS = 15000  # 单份文件等待云端收尾确认�
 # 多算法实验配置：直接修改这里，然后在编辑器里运行本文件，无须命令行参数。
 # 这里设置聚合算法。留空 () 时聚合使用 DEFAULT_GET/POST_SCHEDULER。
 # 单链路发送算法统一使用 original_minrtt。
-DEFAULT_SCHEDULERS = ("adaptive", "adaptive-v2", "original_minrtt", "blest", "ecf")
+DEFAULT_SCHEDULERS = ("adaptive", "adaptive-q2", "original_minrtt", "blest", "ecf")
 DEFAULT_EXECUTION_MODE = "round-robin"
 DEFAULT_SEQUENCE = "balanced"  # 多轮轮换聚合算法位置，fixed 保持固定顺序。
 DEFAULT_DRY_RUN = False  # True=只保存计划，不连接SSH；False=实际测试
@@ -2327,8 +2327,8 @@ def start_server_quiet(
                     actual_scheduler = match.group(1)
                     if scheduler in arrival_benchmark.ARRIVAL_SCHEDULERS:
                         expected_mode = arrival_benchmark.server_mode(args, scheduler)
-                        if f"adaptive_arrival scheduler=adaptive-v2 mode={expected_mode} " not in startup.output:
-                            raise RuntimeError("adaptive-v2 mode was not confirmed in server startup")
+                        if f"adaptive_arrival scheduler=adaptive-q2 mode={expected_mode} " not in startup.output:
+                            raise RuntimeError("adaptive-q2 mode was not confirmed in server startup")
                     if actual_scheduler != arrival_benchmark.resolved_scheduler(scheduler):
                         raise RuntimeError(
                             f"服务端算法不匹配：计划={scheduler}，启动输出={actual_scheduler}"
@@ -2346,7 +2346,7 @@ def start_server_quiet(
                         digest = server.run(f"sha256sum -- /proc/{pid}/exe", timeout_s=5)
                         tokens = digest.output.split()
                         if not source or digest.exit_code or digest.timed_out or digest.truncated or not tokens or len(tokens[0]) != 64:
-                            raise RuntimeError("Cannot confirm adaptive-v2 source/build identity")
+                            raise RuntimeError("Cannot confirm adaptive-q2 source/build identity")
                         args._arrival_server_build = dict(source_build_id=source.group(1), binary_sha256=tokens[0],
                             adaptive_arrival_mode=expected_mode, resolved_scheduler=actual_scheduler, scheduler_variant=scheduler)
                         if scheduler == arrival_benchmark.Q1_SCHEDULER:
@@ -3360,7 +3360,7 @@ def write_aggregation_summary(
 # =============================================================================
 SUPPORTED_SCHEDULERS = (
     "default", "minrtt", "original_minrtt", "backup", "balanced", "rap", "act", "bandwidth",
-    "fastprobe", "fastprobe5", "fastprobe10", "fastprobe20", "fastonly", "adaptive", "adaptive-v2", "peekaboo",
+    "fastprobe", "fastprobe5", "fastprobe10", "fastprobe20", "fastonly", "adaptive", "adaptive-q2", "peekaboo",
     "blest", "ecf", "adaptive-q1",
 )
 SUPPORTED_CC = ("default", "cubic", "bbr")
@@ -3457,8 +3457,8 @@ def build_test_plan(args) -> List[TestCase]:
                         f"{block_id}_{direction}_{mode}", profile, phase, block_id,
                         cycle, scheduler, cc, direction, mode,
                         client_scheduler, cc, server_scheduler, "unchanged", position, before, after,
-                        arrival_mode if scheduler == "adaptive-v2" and direction == "get" else "off",
-                        f"adaptive-v2({arrival_mode if direction == 'get' else 'off'})" if scheduler == "adaptive-v2" else scheduler,
+                        arrival_mode if scheduler == "adaptive-q2" and direction == "get" else "off",
+                        f"adaptive-q2({arrival_mode if direction == 'get' else 'off'})" if scheduler == "adaptive-q2" else scheduler,
                         (getattr(args, "single_link_remote_path", getattr(args, "remote_path", ""))
                          if mode != "agg" else getattr(args, "remote_path", "")) if direction == "get" else "",
                         getattr(args, "get_file_bytes_by_mode", {}).get(mode) if direction == "get" else None,

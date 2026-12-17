@@ -73,7 +73,7 @@ static void config_event(xqc_arrival_t *a)
 {
     char b[4096]; const xqc_arrival_config_t *c=&a->config;
     snprintf(b,sizeof(b),"{\"family\":\"adaptive_arrival_events\",\"schema_version\":1,"
-      "\"event\":\"config\",\"conn_uid\":%"PRIu64",\"scheduler_name\":\"adaptive-v2\","
+      "\"event\":\"config\",\"conn_uid\":%"PRIu64",\"scheduler_name\":\"adaptive-q2\","
       "\"endpoint\":\"server\",\"mode\":\"%s\",\"model_version\":\"%s\","
       "\"queue_model\":\"grouped_bytes_v1\",\"source_build_id\":\"%s\","
       "\"scheduler_variant\":\"%s\",\"q1_queue_us\":%u,\"predictor_revision\":2,"
@@ -84,7 +84,7 @@ static void config_event(xqc_arrival_t *a)
       "\"min_ack_batches\":%u,\"max_sim_events_per_path\":%u,\"max_waiting_streams\":%u,"
       "\"schedule_scan_budget\":%u,\"prediction_log_limit_per_s\":%u}",
       a->conn_uid,xqc_arrival_mode_name(c->mode),XQC_ARRIVAL_MODEL,xqc_arrival_source_build_id(),
-      a->q1_us ? "adaptive-q1" : "adaptive-v2", a->q1_us,
+      a->q1_us ? "adaptive-q1" : "adaptive-q2", a->q1_us,
       c->predict_horizon_us,c->max_defer_episode_us,c->max_defer_stream_us,c->recheck_interval_us,
       c->gain_margin_floor_us,c->gain_margin_rtt_ratio,c->min_valid_rate_samples,
       c->rate_sample_capacity,c->ack_batch_capacity,c->min_ack_batches,c->max_sim_events_per_path,
@@ -610,7 +610,7 @@ int xqc_arrival_fallback(xqc_connection_t *c,xqc_packet_out_t *p,xqc_path_ctx_t 
           "\"conn_uid\":%"PRIu64",\"transfer_id\":\"%s\",\"request_index\":%u,\"stream_id\":%"PRIu64","
           "\"offset\":%"PRIu64",\"length\":%u,\"packet_uid\":%"PRIu64",\"decision_id\":%"PRIu64","
           "\"endpoint\":\"server\",\"direction\":\"get\",\"payload_role\":\"GET_FILE_BODY\","
-          "\"scheduler_name\":\"adaptive-v2\",\"mode\":\"%s\",\"model_version\":\"%s\",\"actual_mono_us\":%"PRIu64","
+          "\"scheduler_name\":\"adaptive-q2\",\"mode\":\"%s\",\"model_version\":\"%s\",\"actual_mono_us\":%"PRIu64","
           "\"role_epoch\":%"PRIu64",\"original_pick_reason\":\"CWND_FALLBACK\",\"original_path_id\":%"PRIu64","
           "\"P\":%s,\"S\":%s,%s\"stream_wait_us\":%"PRIu64",\"gain_us\":%s,\"margin_us\":%s,\"comparison_invalid_reason\":\"%s\",\"would_wait\":%s,\"action\":\"%s\"}",
           a->conn_uid,stream->arrival->transfer_id,stream->arrival->request_index,stream->stream_id,f->ps_offset,f->ps_length,

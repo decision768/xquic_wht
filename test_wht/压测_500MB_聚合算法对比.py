@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""五种聚合配置随机对比：每次聚合500MiB，随后两条单链路各传100MiB。
+"""四种聚合配置随机对比：每次聚合500MiB，随后两条单链路各传100MiB。
 
-每轮包含 ecf、blest、original_minrtt、adaptive-900ms、adaptive-100ms 各一次。
+每轮包含 adaptive-900ms、adaptive-q1、ecf、adaptive-q2 各一次。三个 Adaptive 组的发送端均预热 900 ms。
 每次聚合之后固定插入 rmnet_data0、usb0 各一次 original_minrtt 单链路测速。
-一轮共5次聚合、10次单链路；轮数可修改 DEFAULT_ROUNDS 或使用 -m / --rounds。
+一轮共4次聚合、8次单链路；轮数可修改 DEFAULT_ROUNDS 或使用 -m / --rounds。
 每轮重新打乱聚合顺序，相邻轮次排列不重复；随机种子和完整顺序写入实验计划。
 
 检查计划：python 压测_500MB_聚合算法对比.py -m 10 --dry-run
@@ -15,7 +15,7 @@
 GET数据发送端为服务端；聚合接收端沿用adaptive，单链路两端均用original_minrtt。
 本脚本与同目录配套模块一起使用，源文件不会自动生成或裁剪。
 源文件默认/upload/1-500MiB及/upload/1-100MiB，大小分别为524288000、104857600字节。
-algorithm_summary.csv按五种配置汇总；aggregate_single_link_comparison.csv逐次关联其后两条基线。
+algorithm_summary.csv按四种配置汇总；aggregate_single_link_comparison.csv逐次关联其后两条基线。
 """
 from __future__ import annotations
 
@@ -36,12 +36,12 @@ from typing import Optional
 DEFAULT_ROUNDS = 1
 DEFAULT_RANDOM_SEED = None  # None每次随机；整数种子可复现相同轮数的计划。
 DEFAULT_OUTPUT_ROOT = str(Path(__file__).resolve().parent / "log_500MB_聚合算法对比")
+ADAPTIVE_WARMUP_MS = 900
 AGGREGATE_CONFIGURATIONS = (
+    ("adaptive-900ms", "adaptive", ADAPTIVE_WARMUP_MS),
+    ("adaptive-q1", "adaptive-q1", ADAPTIVE_WARMUP_MS),
     ("ecf", "ecf", None),
-    ("blest", "blest", None),
-    ("original_minrtt", "original_minrtt", None),
-    ("adaptive-900ms", "adaptive", 900),
-    ("adaptive-100ms", "adaptive", 100),
+    ("adaptive-q2", "adaptive-q2", ADAPTIVE_WARMUP_MS),
 )
 FILE_BYTES = 500 * 1024 * 1024
 SINGLE_LINK_FILE_BYTES = 100 * 1024 * 1024
@@ -50,9 +50,9 @@ REQUIRED_RUNTIME_FILES = (
     "adaptive_warmup_observability.py", "new_roadtest_observability_fct.py", "benchmark_telemetry.py",
 )
 DESCRIPTION = (
-    "聚合500MiB算法对比：每轮随机测试ecf、blest、original_minrtt、adaptive-900ms、adaptive-100ms；"
-    "每次聚合后，rmnet_data0和usb0各用original_minrtt下载100MiB。"
-    "每轮15次传输；用--rounds/-m设置轮数，--random-seed复现随机顺序。"
+    "聚合500MiB算法对比：每轮随机测试adaptive-900ms、adaptive-q1、ecf、adaptive-q2；"
+    "三组Adaptive发送端均固定预热900ms。每次聚合后，rmnet_data0和usb0各用original_minrtt下载100MiB。"
+    "每轮12次传输；用--rounds/-m设置轮数，--random-seed复现随机顺序。"
 )
 
 
@@ -93,7 +93,7 @@ def _add_arguments(parser):
     for option, help_text in {
         "--single-link-remote-path": "单链路100MiB源文件URL，默认%(default)s；聚合使用--remote-path的500MiB文件",
         "--order": "本入口固定agg,rmnet,usb：每次聚合后测两条单链路",
-        "--execution-mode": "本入口固定round-robin，每轮随机测试五种聚合配置",
+        "--execution-mode": "本入口固定round-robin，每轮随机测试四种聚合配置",
         "--sequence": "本入口固定fixed，由专用计划生成器随机打乱各轮聚合顺序",
     }.items():
         parser._option_string_actions[option].help = help_text
@@ -120,11 +120,11 @@ def parse_args(argv=None):
         single_link_remote_path=base.DEFAULT_SINGLE_LINK_REMOTE_PATH,
     )
     if args.scheduler is not None or set(args.schedulers) != set(schedulers):
-        raise SystemExit("本入口固定对比ecf、blest、original_minrtt、adaptive-900ms、adaptive-100ms")
+        raise SystemExit("本入口固定对比adaptive-900ms、adaptive-q1、ecf、adaptive-q2")
     if args.warmup_cycles or args.adaptive_warmup_seconds is not None:
-        raise SystemExit("本入口固定Adaptive预热900/100ms，不另加预跑；请保持--warmup-cycles 0")
+        raise SystemExit("本入口固定三组Adaptive均预热900ms，不另加预跑；请保持--warmup-cycles 0")
     if args.execution_mode != "round-robin" or args.sequence != "fixed":
-        raise SystemExit("本入口每轮随机排列五种配置，请保留execution-mode=round-robin、sequence=fixed")
+        raise SystemExit("本入口每轮随机排列四种配置，请保留execution-mode=round-robin、sequence=fixed")
     if args.order != ["agg", "rmnet", "usb"]:
         raise SystemExit("本入口固定每次聚合后插测rmnet_data0、usb0；--order须为agg,rmnet,usb")
     args.sweep_rounds = args.iterations
@@ -133,7 +133,7 @@ def parse_args(argv=None):
         args.random_seed = secrets.randbits(64)
     args.get_file_bytes_by_mode = {"agg": FILE_BYTES, "rmnet": SINGLE_LINK_FILE_BYTES,
                                    "usb": SINGLE_LINK_FILE_BYTES}
-    args.benchmark_profile = "GET_500MiB_randomized_five_configurations_after_each_100MiB_single_links"
+    args.benchmark_profile = "GET_500MiB_randomized_four_configurations_after_each_100MiB_single_links"
     return args
 
 
@@ -159,6 +159,7 @@ def build_test_plan(args):
                 **common, case_id=f"{block}_get_agg", block_id=block, profile=label, mode="agg",
                 scheduler=scheduler, client_scheduler="adaptive", server_scheduler=scheduler,
                 scheduler_label=label, remote_path=args.remote_path, file_bytes=FILE_BYTES,
+                adaptive_arrival_mode=engine.arrival_benchmark.server_mode(args, scheduler),
                 baseline_after=after, warmup_ms=milliseconds or 0,
                 adaptive_warmup_seconds=f"{milliseconds / 1000:.6f}" if milliseconds is not None else None,
             ))
@@ -179,10 +180,12 @@ def write_experiment_plan(root, session, args, plan):
     base.write_experiment_plan(root, session, args, plan)
     path = Path(root) / "experiment_config.json"
     config = json.loads(path.read_text(encoding="utf-8"))
+    aggregate_count = sum(case.mode == "agg" for case in plan)
     config.update(
         script_entrypoint=Path(__file__).name, rounds=args.iterations,
         random_seed=args.random_seed, round_algorithm_orders=args.round_algorithm_orders,
-        algorithm_configurations=[dict(label=label, scheduler=name, warmup_ms=warmup)
+        algorithm_configurations=[dict(label=label, scheduler=name, warmup_ms=warmup,
+                                       adaptive_arrival_mode=engine.arrival_benchmark.server_mode(args, name))
                                   for label, name, warmup in AGGREGATE_CONFIGURATIONS],
         execution_order="shuffle_configurations_each_round_then_aggregate_rmnet_usb",
         randomization_policy="no_identical_adjacent_round_orders",
@@ -191,12 +194,12 @@ def write_experiment_plan(root, session, args, plan):
         single_link_comparison_statistic="paired_after_only_sum_of_two_single_link_rates",
         scheduler_scope="GET sender uses comparison configuration; aggregate receiver=adaptive; single-link both=original_minrtt",
         aggregation_comparison="per_aggregate_rate_divided_by_its_own_two_following_single_link_rates",
-        adaptive_warmup=dict(mode="per_case", values_ms=[900, 100], source="test_plan.csv"),
-        planned_transfers=len(plan), planned_aggregate_transfers=5*args.iterations,
-        planned_single_link_transfers=10*args.iterations,
+        adaptive_warmup=dict(mode="per_case", values_ms=[ADAPTIVE_WARMUP_MS], source="test_plan.csv"),
+        planned_transfers=len(plan), planned_aggregate_transfers=aggregate_count,
+        planned_single_link_transfers=len(plan) - aggregate_count,
     )
     path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-    engine.LOG.info("随机种子=%s；每轮5次500MiB聚合＋10次100MiB单链路，共%s轮",
+    engine.LOG.info("随机种子=%s；每轮4次500MiB聚合＋8次100MiB单链路，共%s轮",
                     args.random_seed, args.iterations)
 
 

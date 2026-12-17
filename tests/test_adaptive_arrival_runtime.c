@@ -412,8 +412,8 @@ int main(void)
     puts("PASS T06: actual in-flight flag prevents duplicate or late ACK window release");teardown();
     int parsed;
     assert(!parse_scheduler("adaptive",&parsed) && parsed==NETINS_UDP_SCHEDULER_ADAPTIVE);
-    assert(!parse_scheduler("adaptive-v2",&parsed) && parsed==NETINS_UDP_SCHEDULER_ADAPTIVE_V2);
-    assert(!strcmp(netins_udp_scheduler_name(parsed),"adaptive-v2"));
+    assert(!parse_scheduler("adaptive-q2",&parsed) && parsed==NETINS_UDP_SCHEDULER_ADAPTIVE_Q2);
+    assert(!strcmp(netins_udp_scheduler_name(parsed),"adaptive-q2"));
     assert(parse_scheduler("adaptive_v2",&parsed)<0);
     puts("PASS T29: public CLI parsing and API name resolution retain the hyphenated name");
     setup(XQC_ARRIVAL_ENFORCE,0);packet(&p,0);xqc_list_add_tail(&p.po_list,&queue.sndq_send_packets);pass();

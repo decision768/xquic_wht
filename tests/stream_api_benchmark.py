@@ -90,7 +90,7 @@ SCHEDULERS = (
     "fastprobe20",
     "fastonly",
     "adaptive",
-    "adaptive-v2",
+    "adaptive-q2",
 )
 
 FIELD_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)=([^\s\r\n]+)")

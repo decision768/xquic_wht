@@ -98,7 +98,7 @@ parse_scheduler(const char *name, int *out)
         {"fastprobe20", NETINS_UDP_SCHEDULER_FASTPROBE20},
         {"fastonly", NETINS_UDP_SCHEDULER_FASTONLY},
         {"adaptive", NETINS_UDP_SCHEDULER_ADAPTIVE},
-        {"adaptive-v2", NETINS_UDP_SCHEDULER_ADAPTIVE_V2},
+        {"adaptive-q2", NETINS_UDP_SCHEDULER_ADAPTIVE_Q2},
         {"peekaboo", NETINS_UDP_SCHEDULER_PEEKABOO},
         {"blest", NETINS_UDP_SCHEDULER_BLEST},
         {"ecf", NETINS_UDP_SCHEDULER_ECF},

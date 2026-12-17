@@ -17,6 +17,7 @@ import shlex
 import time
 from collections import defaultdict
 from pathlib import Path
+from adaptive_warmup_observability import ADAPTIVE_SCHEDULERS
 from adaptive_warmup_observability import enrich as enrich_adaptive_observations
 
 LOG = logging.getLogger("mini_api_get_post_benchmark")
@@ -1465,7 +1466,7 @@ def _summarize(root, manifest, paths):
                 for name, numerator in (("real_utilization", inflight), ("scheduled_utilization", scheduled),
                                         ("total_utilization", inflight+scheduled if supported else None)):
                     record[name] = numerator/eff if supported and eff else None
-                record["role"] = ("not_applicable" if row.get("scheduler_name") not in ("adaptive", "adaptive-v2") else
+                record["role"] = ("not_applicable" if row.get("scheduler_name") not in ADAPTIVE_SCHEDULERS else
                                   "unassigned" if not row.get("primary_valid") else
                                   "primary" if path.get("path_id") == row.get("primary_path_id") else
                                   "secondary" if path.get("path_id") == row.get("secondary_path_id") else "other")

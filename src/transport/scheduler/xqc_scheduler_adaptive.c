@@ -1745,7 +1745,7 @@ xqc_adaptive_scheduler_conn_close_diag(void *scheduler,
 void xqc_adaptive_v2_init_core(void *scheduler, xqc_log_t *log, xqc_scheduler_params_t *params)
 {
     xqc_adaptive_scheduler_init(scheduler, log, params);
-    ((xqc_adaptive_scheduler_t *)scheduler)->sched_diag.sched_name = "adaptive-v2";
+    ((xqc_adaptive_scheduler_t *)scheduler)->sched_diag.sched_name = "adaptive-q2";
 }
 
 xqc_path_ctx_t *
@@ -1825,7 +1825,7 @@ xqc_adaptive_observer_json(xqc_connection_t *conn, char *out, size_t cap)
         "\"fallback_scheduled_reservation_count\":%"PRIu64","
         "\"fallback_real_inflight_bytes\":%"PRIu64",\"fallback_scheduled_reservation_bytes\":%"PRIu64","
         "\"reinject_selected_bytes\":%"PRIu64,
-        conn->scheduler_callback->xqc_scheduler_get_path == xqc_adaptive_v2_scheduler_cb.xqc_scheduler_get_path ? "adaptive-v2" : "adaptive",
+        conn->scheduler_callback->xqc_scheduler_get_path == xqc_adaptive_v2_scheduler_cb.xqc_scheduler_get_path ? "adaptive-q2" : "adaptive",
         xqc_adaptive_phase_name(a->phase), a->warmup_config_us ? "fixed_duration" : "legacy_thresholds",
         warmup, started, ended, duration, exit_reason, a->warmup_elapsed_us ? "true" : "false", a->primary_valid ? "true" : "false", primary, secondary,
         a->probe_pct, conn->observer ? conn->observer->role_epoch : 0,

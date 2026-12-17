@@ -22,10 +22,10 @@
   python 压测_1GiB_GET_FCT.py --iterations 1
 仅选一个聚合调度器：
   python 压测_1GiB_GET_FCT.py --scheduler original_minrtt --iterations 1
-adaptive-v2默认启用enforce模式：
-  python 压测_1GiB_GET_FCT.py --scheduler adaptive-v2 --iterations 1
+adaptive-q2默认启用enforce模式：
+  python 压测_1GiB_GET_FCT.py --scheduler adaptive-q2 --iterations 1
 需要只观测、不执行等待策略时，显式切换shadow：
-  python 压测_1GiB_GET_FCT.py --scheduler adaptive-v2 --adaptive-arrival-mode shadow --iterations 1
+  python 压测_1GiB_GET_FCT.py --scheduler adaptive-q2 --adaptive-arrival-mode shadow --iterations 1
 
 依赖和辅助模块沿用同目录原脚本；实际运行依赖见 requirements-telemetry.txt。
 """
@@ -57,7 +57,7 @@ DEFAULT_OUTPUT_ROOT = str(Path(__file__).resolve().parent / "log_1GB_GET")
 
 # 沿用现有脚本的算法列表和500轮设置；试跑用 --iterations 1。
 # minrtt 等其他已注册算法可用 --scheduler/--schedulers 选择。
-DEFAULT_SCHEDULERS = ("adaptive", "adaptive-v2", "original_minrtt", "blest", "ecf")
+DEFAULT_SCHEDULERS = ("adaptive", "adaptive-q2", "original_minrtt", "blest", "ecf")
 DEFAULT_ITERATIONS = 500
 DEFAULT_CC = "bbr"
 DEFAULT_CLIENT_TIMEOUT_MS = 600000

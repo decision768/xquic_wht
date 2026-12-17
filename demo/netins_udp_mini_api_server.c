@@ -47,7 +47,7 @@ usage(const char *program)
         "  --max-connections N     Connections to serve (default 1)\n"
         "  --version               Print experiment version and exit\n"
         "  --scheduler NAME        Sender scheduler, including original_minrtt, peekaboo, blest and ecf (default adaptive)\n"
-        "  --adaptive-warmup-seconds SEC  Fixed adaptive/adaptive-v2 warmup, e.g. 0.1 or 1; default legacy 0.5--0.8 s\n"
+        "  --adaptive-warmup-seconds SEC  Fixed adaptive/adaptive-q2 warmup, e.g. 0.1 or 1; default legacy 0.5--0.8 s\n"
         "  --adaptive-arrival-mode off|shadow|enforce  (default off)\n"
         "  --adaptive-arrival-KEY VALUE  Configure any arrival v1 field (use underscores)\n"
         "  --log-level N           0=debug, 1=info, 2=warn, 3=error (default 0)\n"
@@ -92,7 +92,7 @@ parse_scheduler(const char *name, int *out)
         {"fastprobe20", NETINS_UDP_SCHEDULER_FASTPROBE20},
         {"fastonly", NETINS_UDP_SCHEDULER_FASTONLY},
         {"adaptive", NETINS_UDP_SCHEDULER_ADAPTIVE},
-        {"adaptive-v2", NETINS_UDP_SCHEDULER_ADAPTIVE_V2},
+        {"adaptive-q2", NETINS_UDP_SCHEDULER_ADAPTIVE_Q2},
         {"peekaboo", NETINS_UDP_SCHEDULER_PEEKABOO},
         {"blest", NETINS_UDP_SCHEDULER_BLEST},
         {"ecf", NETINS_UDP_SCHEDULER_ECF},
@@ -241,13 +241,13 @@ parse_args(int argc, char **argv, server_options_t *options)
     int has_private_key = options->private_key_file != NULL;
     if (options->adaptive_warmup_us
         && options->scheduler != NETINS_UDP_SCHEDULER_ADAPTIVE
-        && options->scheduler != NETINS_UDP_SCHEDULER_ADAPTIVE_V2)
+        && options->scheduler != NETINS_UDP_SCHEDULER_ADAPTIVE_Q2)
     {
-        fprintf(stderr, "--adaptive-warmup-seconds requires --scheduler adaptive or adaptive-v2\n");
+        fprintf(stderr, "--adaptive-warmup-seconds requires --scheduler adaptive or adaptive-q2\n");
         return -1;
     }
     return xqc_arrival_config_validate(&options->arrival) == 0
-        && (options->arrival.mode == XQC_ARRIVAL_OFF || strcmp(options->scheduler_name, "adaptive-v2") == 0)
+        && (options->arrival.mode == XQC_ARRIVAL_OFF || strcmp(options->scheduler_name, "adaptive-q2") == 0)
         && has_certificate == has_private_key
         && options->root_path != NULL
         && (options->zlog_category == NULL
@@ -381,7 +381,7 @@ main(int argc, char **argv)
         return EXIT_SUCCESS;
     }
     if (argc == 2 && strcmp(argv[1], "--telemetry-capabilities") == 0) {
-        puts("{\"transport_schema\":2,\"event_schema\":1,\"hol_event_accounting\":true,\"segmented_writer\":true,\"observer_revision\":2,\"clock_domain\":\"CLOCK_MONOTONIC\",\"task_checkpoint\":true,\"get_task_confirmation\":true,\"adaptive_arrival_schema\":1,\"adaptive_v2\":true,\"adaptive_metrics_revision\":1}");
+        puts("{\"transport_schema\":2,\"event_schema\":1,\"hol_event_accounting\":true,\"segmented_writer\":true,\"observer_revision\":2,\"clock_domain\":\"CLOCK_MONOTONIC\",\"task_checkpoint\":true,\"get_task_confirmation\":true,\"adaptive_arrival_schema\":1,\"adaptive_q2\":true,\"adaptive_metrics_revision\":1}");
         return EXIT_SUCCESS;
     }
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {

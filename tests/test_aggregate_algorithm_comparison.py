@@ -1,4 +1,4 @@
-"""Check randomized five-configuration GET plans and the mixed-size transfer wiring."""
+"""Check randomized four-configuration GET plans and the mixed-size transfer wiring."""
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import csv
 import importlib.util
@@ -29,7 +29,7 @@ def load(name, path):
 
 entry = load("aggregate_algorithm_comparison_tests", SOURCE)
 core = entry.engine
-LABELS = {"ecf", "blest", "original_minrtt", "adaptive-900ms", "adaptive-100ms"}
+LABELS = {"adaptive-900ms", "adaptive-q1", "ecf", "adaptive-q2"}
 
 
 def read_csv(path):
@@ -66,19 +66,19 @@ class AggregateAlgorithmComparison(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
             config_path = next((Path(folder) / "logs").glob("*/experiment_config.json"))
             config = json.loads(config_path.read_text(encoding="utf-8"))
-            self.assertEqual(config["planned_transfers"], 150)
-            self.assertEqual(config["planned_aggregate_transfers"], 50)
-            self.assertEqual(config["planned_single_link_transfers"], 100)
+            self.assertEqual(config["planned_transfers"], 120)
+            self.assertEqual(config["planned_aggregate_transfers"], 40)
+            self.assertEqual(config["planned_single_link_transfers"], 80)
 
     def test_every_configuration_has_its_own_following_single_link_pair(self):
         args = entry.parse_args(["-m", "3", "--random-seed", "123"])
         plan = entry.build_test_plan(args)
-        self.assertEqual(len(plan), 45)
-        self.assertEqual(len({case.case_id for case in plan}), 45)
+        self.assertEqual(len(plan), 36)
+        self.assertEqual(len({case.case_id for case in plan}), 36)
         for number in range(1, 4):
             cases = [case for case in plan if case.round == number]
             self.assertEqual({case.scheduler_label for case in cases if case.mode == "agg"}, LABELS)
-            for position in range(5):
+            for position in range(4):
                 agg, rmnet, usb = cases[position*3:position*3+3]
                 self.assertEqual([case.mode for case in (agg, rmnet, usb)], ["agg", "rmnet", "usb"])
                 self.assertEqual(agg.file_bytes, 524288000)
@@ -91,9 +91,36 @@ class AggregateAlgorithmComparison(unittest.TestCase):
                     self.assertEqual(single.after_algorithm, agg.scheduler_label)
                     self.assertEqual(single.baseline_position, agg.baseline_after)
                     self.assertIsNone(single.adaptive_warmup_seconds)
-                expected = {"adaptive-900ms": "0.900000", "adaptive-100ms": "0.100000"}
-                self.assertEqual(agg.adaptive_warmup_seconds, expected.get(agg.scheduler_label))
+                self.assertEqual(agg.adaptive_warmup_seconds, None if agg.scheduler == "ecf" else "0.900000")
+                self.assertEqual(agg.adaptive_arrival_mode, "enforce" if agg.scheduler == "adaptive-q2" else "off")
+                self.assertEqual(agg.warmup_ms, 0 if agg.scheduler == "ecf" else 900)
                 self.assertEqual((agg.sweep_round, agg.algorithm_position), (number, position+1))
+
+    def test_server_launch_passes_fixed_warmup_to_each_adaptive_variant(self):
+        args = entry.parse_args(["-m", "1", "--random-seed", "42"])
+        plan = entry.build_test_plan(args)
+        for case in (case for case in plan if case.mode == "agg"):
+            with self.subTest(scheduler=case.scheduler), patch.object(core, "observe", return_value=None):
+                args.adaptive_warmup_seconds = case.adaptive_warmup_seconds
+                remote = Mock()
+                remote.run.side_effect = RuntimeError("captured server launch")
+                with self.assertRaisesRegex(RuntimeError, "captured server launch"):
+                    core.start_server_quiet(remote, args, 1, "/tmp/test/server.pid", "test",
+                                            scheduler=case.server_scheduler)
+                command = remote.run.call_args.args[0]
+                if case.scheduler == "ecf":
+                    self.assertIn("--scheduler ecf ", command)
+                    self.assertNotIn("--adaptive-warmup-seconds", command)
+                else:
+                    self.assertIn("--adaptive-warmup-seconds 0.900000 ", command)
+                if case.scheduler == "adaptive-q1":
+                    self.assertIn("XQC_ADAPTIVE_Q1_US=10000 ", command)
+                    self.assertIn("--scheduler adaptive-q2 ", command)
+                    self.assertIn("--adaptive-arrival-mode off ", command)
+                if case.scheduler == "adaptive-q2":
+                    self.assertIn("XQC_ADAPTIVE_Q1_US=0 ", command)
+                    self.assertIn("--scheduler adaptive-q2 ", command)
+                    self.assertIn("--adaptive-arrival-mode enforce ", command)
 
     def test_shuffle_is_reproducible_and_changes_between_rounds(self):
         def plan(seed):
@@ -108,7 +135,7 @@ class AggregateAlgorithmComparison(unittest.TestCase):
         with patch.object(entry.secrets, "randbits", return_value=12345):
             self.assertEqual(entry.parse_args([]).random_seed, 12345)
         with patch.object(entry, "DEFAULT_ROUNDS", 2):
-            self.assertEqual(len(entry.build_test_plan(entry.parse_args([]))), 30)
+            self.assertEqual(len(entry.build_test_plan(entry.parse_args([]))), 24)
 
     def test_rejects_options_that_silently_change_the_experiment(self):
         for argv in (["-m", "0"], ["--direction", "post"], ["--repeat", "2"],
@@ -126,9 +153,9 @@ class AggregateAlgorithmComparison(unittest.TestCase):
                                          "--output-root", folder]), 0)
             root = next(Path(folder).iterdir())
             config = json.loads((root / "experiment_config.json").read_text(encoding="utf-8"))
-            self.assertEqual((config["planned_transfers"], config["maximum_attempts"]), (30, 30))
-            self.assertEqual((config["planned_aggregate_transfers"], config["planned_single_link_transfers"]), (10, 20))
-            self.assertEqual(config["measured_planned_get_bytes"], 10*524288000+20*104857600)
+            self.assertEqual((config["planned_transfers"], config["maximum_attempts"]), (24, 24))
+            self.assertEqual((config["planned_aggregate_transfers"], config["planned_single_link_transfers"]), (8, 16))
+            self.assertEqual(config["measured_planned_get_bytes"], 8*524288000+16*104857600)
             self.assertEqual(config["single_link_comparison_statistic"], "paired_after_only_sum_of_two_single_link_rates")
             self.assertEqual(config["random_seed"], 42)
             rows = read_csv(root / "test_plan.csv")
@@ -148,7 +175,7 @@ class AggregateAlgorithmComparison(unittest.TestCase):
             entry.write_experiment_results(root, "test", args, plan, records,
                                            {case.case_id for case in plan[:4]})
             rows = read_csv(root / "aggregate_single_link_comparison.csv")
-            self.assertEqual(len(rows), 5)
+            self.assertEqual(len(rows), 4)
             self.assertEqual(rows[0]["aggregation_ratio_pct"], "100.0")
             self.assertEqual(rows[1]["aggregate_status"], "ABORTED")
             self.assertEqual(rows[1]["rmnet_status"], "NOT_RUN")
@@ -217,15 +244,14 @@ class AggregateAlgorithmComparison(unittest.TestCase):
             self.assertEqual(entry.main(["-m", "2", "--random-seed", "42", "--cooldown-s", "0",
                                          "--output-root", folder]), 0)
             root = next(Path(folder).iterdir())
-            self.assertEqual(len(commands), 30)
+            self.assertEqual(len(commands), 24)
             expected_starts = []
             for info, argv in zip(beginnings, commands):
                 key = (info["server_scheduler"], info["adaptive_warmup_seconds"])
                 if not expected_starts or expected_starts[-1] != key: expected_starts.append(key)
-                if info["mode"] == "agg" and info["scheduler"] == "adaptive":
-                    seconds = {100: "0.100000", 900: "0.900000"}[info["warmup_ms"]]
-                    self.assertEqual(info["adaptive_warmup_seconds"], seconds)
-                    self.assertEqual(info["adaptive_warmup_us"], info["warmup_ms"]*1000)
+                if info["mode"] == "agg" and info["scheduler"] != "ecf":
+                    self.assertEqual(info["adaptive_warmup_seconds"], "0.900000")
+                    self.assertEqual(info["adaptive_warmup_us"], 900000)
                 # GET warmup belongs to the sending server, not the receiving client.
                 self.assertNotIn("--adaptive-warmup-seconds", argv)
                 self.assertEqual(argv[argv.index("--repeat")+1], "1")
@@ -234,23 +260,24 @@ class AggregateAlgorithmComparison(unittest.TestCase):
                     self.assertEqual(argv[argv.index("--scheduler")+1], "original_minrtt")
             self.assertEqual(starts, expected_starts)
             self.assertEqual(replacements["server_preflight"].call_count, 2)
-            self.assertEqual(replacements["cleanup_board_attempt"].call_count, 30)
+            self.assertEqual(replacements["cleanup_board_attempt"].call_count, 24)
             rows = read_csv(root / "aggregate_single_link_comparison.csv")
-            self.assertEqual(len(rows), 10)
+            self.assertEqual(len(rows), 8)
             self.assertTrue(all(row["comparison_status"] == "OK" for row in rows))
             self.assertTrue(all(float(row["aggregation_ratio_pct"]) == 250 for row in rows))
-            self.assertEqual(len(read_csv(root / "algorithm_summary.csv")), 7)
+            self.assertEqual(len(read_csv(root / "algorithm_summary.csv")), 6)
             self.assertFalse(list(root.rglob("aggregation_summary*.csv")))
             messages = [call.args[0] % call.args[1:] for call in log.call_args_list]
             self.assertTrue(any("第 2/2 轮" in message for message in messages))
             self.assertTrue(any("adaptive-900ms" in message for message in messages))
-            self.assertTrue(any("adaptive-100ms" in message for message in messages))
+            self.assertTrue(any("adaptive-q1" in message for message in messages))
+            self.assertTrue(any("adaptive-q2" in message for message in messages))
 
     def test_existing_entry_keeps_its_original_defaults(self):
         old = load("algorithm_comparison_old_500mb", ROOT / "test_wht/压测_500MB_GET_FCT.py")
         entry.parse_args(["-m", "2"])
         args = old.parse_args(["--iterations", "1"])
-        self.assertIn("adaptive-v2", args.schedulers)
+        self.assertIn("adaptive-q2", args.schedulers)
         self.assertNotEqual(args.order, ["agg", "rmnet", "usb"])
 
 

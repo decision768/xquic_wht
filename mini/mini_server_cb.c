@@ -1933,7 +1933,7 @@ xqc_mini_svr_h3_conn_create_notify(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid,
             user_conn->api_backend, user_conn);
     }
 
-    if (strcmp(user_conn->ctx->args->quic_cfg.mp_sched, "adaptive-v2") == 0) {
+    if (strcmp(user_conn->ctx->args->quic_cfg.mp_sched, "adaptive-q2") == 0) {
         char arrival_prefix[1400];
         const char *base = user_conn->ctx->args->arrival_config.output_prefix;
         if (!base[0]) base = user_conn->ctx->args->observer_config.output_prefix;
