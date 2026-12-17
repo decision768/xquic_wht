@@ -153,6 +153,91 @@ int main(void)
 """
 
 
+def ca_tick_test():
+    """Exercise the production tick with synthetic 100 ms path counters."""
+    folder = ROOT / "src/transport/scheduler"
+    source = (folder / "xqc_scheduler_ca_adaptive.c").read_text(encoding="utf-8")
+    header = (folder / "xqc_scheduler_ca_adaptive.h").read_text(encoding="utf-8")
+    types = header[header.index("typedef enum"):header.index("xqc_ca_state_t *xqc_ca_state(")]
+    constants = "\n".join(line for line in source.splitlines() if line.startswith("#define CA_"))
+    functions = "\n".join(function(source, name) for name in
+                          ("ca_stop", "xqc_ca_unavailable", "ca_new_stream", "ca_mean", "ca_tick"))
+    return """
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <xquic/xqc_ca_adaptive.h>
+typedef int xqc_gp_timer_id_t;
+struct xqc_send_ctl_s {
+    uint64_t observer_stream_sent_bytes, observer_stream_retrans_bytes,
+             observer_stream_reinject_bytes, ctl_delivered, ctl_bytes_send;
+};
+struct xqc_path_ctx_s { xqc_send_ctl_t *path_send_ctl; };
+""" + types + constants + "\n" + functions + """
+static xqc_ca_state_t s;
+static xqc_send_ctl_t counters[2];
+static xqc_path_ctx_t lo = {counters}, hi = {counters + 1}, *paths[] = {&lo, &hi};
+static uint64_t now;
+
+static void step(unsigned low, unsigned high, int report) {
+    now += XQC_CA_REPORT_US;
+    if (report) {
+        s.feedback_us = s.elapsed = now;
+        s.received += low + high;
+    }
+    s.low_opportunity = 1;
+    for (int i = 0; i < 2; ++i) {
+        unsigned n = i ? high : low;
+        if (n) {
+            s.path[i].last_sample_us = now;
+            s.path[i].samples += 25;
+        }
+        counters[i].observer_stream_sent_bytes += n;
+        counters[i].ctl_delivered += n * 104 / 100;
+        counters[i].ctl_bytes_send += n * 104 / 100;
+    }
+    ca_tick(&s, paths, now);
+}
+
+static void enter(unsigned low, unsigned high) {
+    memset(&s, 0, sizeof(s));
+    memset(counters, 0, sizeof(counters));
+    s.config = (xqc_ca_config_t)XQC_CA_DEFAULT_CONFIG;
+    s.size = 500 * 1048576;
+    s.deadline = s.config.baseline_us * (100 + s.config.slack_pct) / 100;
+    s.efficiency = 0.95;
+    now = 900000;
+    s.received = 9 * (low + high);
+    for (unsigned i = 0; i < CA_HISTORY + CA_ENTER_TICKS; ++i) step(low, high, 1);
+    assert(s.mode == CA_COST);
+}
+
+int main(void) {
+    enter(1200000, 1800000);
+    assert(s.target_wire > 0);
+    step(100000, 1800000, 0);
+    assert(s.mode == CA_RECOVERY && !strcmp(s.reason, "capacity") && s.target_wire == 0);
+    enter(4000000, 500000);
+    for (unsigned i = 1; i < CA_PROBE_US / XQC_CA_REPORT_US; ++i) {
+        step(4000000, 0, 1);
+        assert(s.mode == CA_COST && s.target_wire == 0);
+    }
+    step(4000000, 0, 0);
+    assert(s.mode == CA_PERFORMANCE && !strcmp(s.reason, "refresh"));
+    enter(4000000, 500000);
+    step(0, 0, 1);
+    assert(s.mode == CA_RECOVERY && !strcmp(s.reason, "cheap_unavailable"));
+    enter(1200000, 1800000);
+    s.path[1].last_sample_us = now - CA_STALE_US;
+    step(1200000, 0, 1);
+    assert(s.mode == CA_RECOVERY && !strcmp(s.reason, "samples"));
+    puts("PASS ca_adaptive: missed feedback, intentional pause, refresh, real sample loss");
+    return 0;
+}
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--cc", default="cc")
@@ -167,14 +252,15 @@ def main():
             shim = output / "compat" / name
             shim.parent.mkdir(parents=True, exist_ok=True)
             shim.write_text("#include <winsock2.h>\n#include <ws2tcpip.h>\n", encoding="utf-8")
-    for kind, source in [(role, cli_test(role)) for role in ("server", "client")] + [("predicate", predicate_test())]:
+    cases = [(role, cli_test(role)) for role in ("server", "client")]
+    for kind, source in cases + [("predicate", predicate_test()), ("ca_tick", ca_tick_test())]:
         path = output / (kind + ".c")
         path.write_text(source, encoding="utf-8")
         binary = output / (kind + (".exe" if os.name == "nt" else ""))
         cmd = compiler + ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I.", "-Iinclude", str(path)]
         if os.name == "nt":
             cmd += ["-I" + str(output / "compat")]
-        if kind != "predicate":
+        if kind in ("server", "client"):
             cmd += ["src/transport/scheduler/adaptive_arrival_predictor.c"]
         if os.name != "nt":
             cmd += ["-lm"]

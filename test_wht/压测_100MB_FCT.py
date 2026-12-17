@@ -1955,7 +1955,7 @@ def parse_gx_args(argv: Optional[Sequence[str]] = None, *, get_only=False,
             default=DEFAULT_POST_REMOTE_AGG,
         )
     scheduler_group = parser.add_mutually_exclusive_group()
-    scheduler_group.add_argument("--scheduler", default=None)
+    scheduler_group.add_argument("--scheduler", default=None, help="聚合发送端调度器，ca_adaptive 仅用于 GET")
     scheduler_group.add_argument("--schedulers", type=validate_schedulers, default=None)
     arrival_benchmark.add_arguments(parser)
     warmup_observability.add_arguments(parser)
@@ -2176,6 +2176,16 @@ def parse_gx_args(argv: Optional[Sequence[str]] = None, *, get_only=False,
     if not 0 <= args.accept_timeout_ms <= max_wire_ms or not 0 < args.serve_timeout_ms <= max_wire_ms:
         parser.error("服务端timeout参数无效")
     active_directions = ("get", "post") if args.direction == "both" else (args.direction,)
+    uses_ca = "ca_adaptive" in (args.schedulers or [args.scheduler])
+    if uses_ca:
+        if args.direction != "get":
+            parser.error("ca_adaptive 仅支持 GET，请使用 --direction get")
+        try:
+            warmup_observability.ca_configuration(args)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif any(key.startswith("ca_") and value is not None for key, value in vars(args).items()):
+        parser.error("--ca-* 参数需要选择 ca_adaptive")
     for direction in active_directions:
         scheduler, cc = transfer_algorithms_for_direction(args, direction)
         if not scheduler or not cc:
@@ -2230,14 +2240,21 @@ def validate_server_scheduler_support(server: SSHRemote, args) -> None:
             "请先在原构建环境编译并部署配套服务端。未开始传输。\n"
             + result.diagnostic_output[-2000:]
         )
+    if "ca_adaptive" in (args.schedulers or [args.scheduler]):
+        required = ["ca_adaptive", "--adaptive-warmup-seconds",
+                    *warmup_observability.ca_arguments(warmup_observability.CA_DEFAULTS)[::2]]
+        missing = [item for item in required if item not in result.diagnostic_output]
+        if missing:
+            raise RuntimeError("服务端缺少 ca_adaptive 支持，请更新可执行文件：" + ", ".join(missing))
 
 
-def scheduler_log_label(scheduler: str, warmup_us: Optional[int] = None) -> str:
+def scheduler_log_label(scheduler: str, warmup_us: Optional[int] = None, ca_config=None) -> str:
     if warmup_us is None:
         return scheduler
     whole_ms, fraction_us = divmod(warmup_us, 1000)
     milliseconds = f"{whole_ms}.{fraction_us:03d}".rstrip("0") if fraction_us else str(whole_ms)
-    return f"{scheduler}-{milliseconds}ms"
+    suffix = f"-{ca_config['ca_slack_pct']:02d}pct" if ca_config else ""
+    return f"{scheduler}-{milliseconds}ms{suffix}"
 
 
 def start_server_quiet(
@@ -2247,10 +2264,16 @@ def start_server_quiet(
     remote_pidfile: str,
     session_token: str,
     scheduler: str = "adaptive",
+    ca_config=None,
 ) -> int:
     if scheduler not in SUPPORTED_SCHEDULERS:
         raise ValueError(f"不支持的服务端调度算法：{scheduler}")
     args._server_warmup_confirmed_us = None
+    if scheduler == "ca_adaptive":
+        ca_config = ca_config or warmup_observability.ca_configuration(args)
+    else:
+        ca_config = None
+    options = warmup_observability.arguments(args, scheduler) + warmup_observability.ca_arguments(ca_config)
     state_dir = posixpath.dirname(remote_pidfile)
     startup_file = posixpath.join(state_dir, f"server_startup_{scheduler}_{time.time_ns()}.log")
     startup_error_file = posixpath.splitext(startup_file)[0] + ".stderr.log"
@@ -2275,7 +2298,7 @@ def start_server_quiet(
         f"--serve-timeout-ms {int(args.serve_timeout_ms)} "
         f"--max-connections {int(max_connections)} "
         f"--scheduler {q(scheduler)} "
-        + " ".join(q(item) for item in warmup_observability.arguments(args, scheduler)) + " "
+        + " ".join(q(item) for item in options) + " "
         + arrival_benchmark.server_arguments(args, scheduler, state_dir)
         + (observe(args, "server_arguments") or "")
         + f"> {q(startup_file)} 2> {q(startup_error_file)} < /dev/null & "
@@ -2350,7 +2373,8 @@ def start_server_quiet(
                             adaptive_arrival_mode=expected_mode, resolved_scheduler=scheduler)
                     LOG.info(
                         "云端API服务端已就绪: pid=%s udp=%s scheduler=%s max_connections=%s",
-                        pid, args.quic_port, scheduler_log_label(actual_scheduler, expected_warmup), max_connections,
+                        pid, args.quic_port, scheduler_log_label(actual_scheduler, expected_warmup, ca_config),
+                        max_connections,
                     )
                     return pid
                 # 端口可先于启动信息刷新就绪，继续在原有超时内等待。
@@ -3358,7 +3382,7 @@ def write_aggregation_summary(
 SUPPORTED_SCHEDULERS = (
     "default", "minrtt", "original_minrtt", "backup", "balanced", "rap", "act", "bandwidth",
     "fastprobe", "fastprobe5", "fastprobe10", "fastprobe20", "fastonly", "adaptive", "adaptive-v2", "peekaboo",
-    "blest", "ecf",
+    "blest", "ecf", "ca_adaptive",
 )
 SUPPORTED_CC = ("default", "cubic", "bbr")
 
@@ -3397,6 +3421,11 @@ class TestCase:
     scheduler_label: str = ""
     remote_path: str = ""
     file_bytes: Optional[int] = None
+    ca_baseline_us: Optional[int] = None
+    ca_slack_pct: Optional[int] = None
+    ca_alpha_pct: Optional[int] = None
+    ca_cheap_price: Optional[int] = None
+    ca_expensive_price: Optional[int] = None
 
 
 def balanced_algorithm_order(profiles: Sequence[str], cycle: int) -> List[str]:
@@ -3444,15 +3473,23 @@ def build_test_plan(args) -> List[TestCase]:
                         block_id += f"_{position}"
                     client_scheduler = "adaptive" if direction == "get" else scheduler
                     server_scheduler = scheduler if direction == "get" else "adaptive"
+                    ca = warmup_observability.ca_configuration(args) if scheduler == "ca_adaptive" else {}
+                    label = scheduler
+                    if ca:
+                        warmup_us = warmup_observability.configuration(args, scheduler)["adaptive_warmup_us"]
+                        label = scheduler_log_label(scheduler, warmup_us, ca)
+                    elif scheduler == "adaptive-v2":
+                        label = f"adaptive-v2({arrival_mode if direction == 'get' else 'off'})"
                     plan.append(TestCase(
                         f"{block_id}_{direction}_{mode}", profile, phase, block_id,
                         cycle, scheduler, cc, direction, mode,
                         client_scheduler, cc, server_scheduler, "unchanged", position, before, after,
                         arrival_mode if scheduler == "adaptive-v2" and direction == "get" else "off",
-                        f"adaptive-v2({arrival_mode if direction == 'get' else 'off'})" if scheduler == "adaptive-v2" else scheduler,
+                        label,
                         (getattr(args, "single_link_remote_path", getattr(args, "remote_path", ""))
                          if mode != "agg" else getattr(args, "remote_path", "")) if direction == "get" else "",
                         getattr(args, "get_file_bytes_by_mode", {}).get(mode) if direction == "get" else None,
+                        **ca,
                     ))
     return plan
 
@@ -3548,6 +3585,11 @@ def write_experiment_plan(root: Path, session: str, args, plan: Sequence[TestCas
         "maximum_attempts": len(plan) * (args.retries + 1),
         "algorithm_position_counts": position_counts if args.execution_mode == "round-robin" else None,
     }
+    if any(c.server_scheduler == "ca_adaptive" for c in plan):
+        ca_warmup = warmup_observability.configuration(args, "ca_adaptive")
+        config["ca_adaptive"] = {**warmup_observability.ca_configuration(args), **ca_warmup}
+        if all(c.server_scheduler == "ca_adaptive" for c in plan if c.mode == "agg"):
+            config["adaptive_warmup"] = ca_warmup
     (root / "experiment_config.json").write_text(
         json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
     fields = ["experiment_id", *TestCase.__dataclass_fields__, "files_per_connection"]
@@ -3678,8 +3720,7 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
     records: List[Dict[str, object]] = []
     started_cases = set()
     last_block = None
-    current_server_scheduler: Optional[str] = None
-    current_server_warmup: Optional[str] = None
+    current_server_config = None
     requested_warmup = getattr(args, "adaptive_warmup_seconds", None)
     remote_activity_started = False
     interrupted = False
@@ -3750,6 +3791,9 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
         for case in plan:
             args.adaptive_warmup_seconds = getattr(case, "adaptive_warmup_seconds", None) or requested_warmup
             server_warmup = warmup_observability.configuration(args, case.server_scheduler)["adaptive_warmup_seconds"]
+            ca_config = (warmup_observability.ca_configuration(args, case)
+                         if case.server_scheduler == "ca_adaptive" else None)
+            server_config = (case.server_scheduler, server_warmup, ca_config)
             round_index, direction, mode = case.round, case.direction, case.mode
             if direction == "get":
                 _, get_expected_size, get_expected_sha = get_sources[case.remote_path]
@@ -3782,7 +3826,7 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                              display_scheduler)
             if new_block and last_block is not None and args.algorithm_cooldown_s > 0:
                 time.sleep(args.algorithm_cooldown_s)
-            if server_started and (current_server_scheduler, current_server_warmup) != (case.server_scheduler, server_warmup):
+            if server_started and current_server_config != server_config:
                 if not stop_server(server, server_pid, args.server_executable, remote_pidfile, session):
                     raise RuntimeError("无法确认原服务端已停止，拒绝切换算法或开始传输")
                 arrival_benchmark.collect(server, remote_state_dir, log_root)
@@ -3801,11 +3845,11 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                 server_started = True
                 server_pid = start_server_quiet(
                     server, args, max_connections, remote_pidfile, session,
-                    scheduler=case.server_scheduler)
-                current_server_scheduler = case.server_scheduler
-                current_server_warmup = server_warmup
+                    scheduler=case.server_scheduler, ca_config=ca_config)
+                current_server_config = server_config
                 append_json_record(log_root / "server_starts.jsonl", {
                     **case_metadata(case, session), "server_pid": server_pid,
+                    **(ca_config or {}),
                     **getattr(args, "_arrival_server_build", {}),
                     "started_at": datetime.now().isoformat(),
                     "confirmed_adaptive_warmup_us": getattr(args, "_server_warmup_confirmed_us", None),

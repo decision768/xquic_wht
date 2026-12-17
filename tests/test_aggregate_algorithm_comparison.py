@@ -38,6 +38,58 @@ def read_csv(path):
 
 
 class AggregateAlgorithmComparison(unittest.TestCase):
+    def test_ca_get_sender_options_and_single_link_isolation(self):
+        base = load("ca_get_test", SOURCE.with_name("压测_500MB_GET_FCT.py"))
+        engine = base.engine
+        for pct in (5, 10, 15):
+            args = base.parse_args(["--iterations", "1", "--scheduler", "ca_adaptive",
+                                    "--adaptive-warmup-seconds", "1.2", "--ca-slack-pct", str(pct),
+                                    "--ca-baseline-seconds", "17.000019", "--ca-alpha-pct", "0",
+                                    "--ca-cheap-price", "2", "--ca-expensive-price", "7"])
+            plan = engine.build_test_plan(args)
+            agg, = [case for case in plan if case.mode == "agg"]
+            self.assertEqual(agg.client_scheduler, "adaptive")
+            self.assertEqual(agg.server_scheduler, "ca_adaptive")
+            self.assertEqual(agg.scheduler_label, f"ca_adaptive-1200ms-{pct:02d}pct")
+            self.assertEqual(agg.ca_baseline_us, 17000019)
+            self.assertTrue(all(c.ca_slack_pct is None for c in plan if c.mode != "agg"))
+            config = engine.warmup_observability.ca_configuration(args, agg)
+            for name, warmup in (("ca_adaptive", 1200000), ("original_minrtt", 0)):
+                remote = Mock()
+                remote.run.side_effect = [
+                    engine.CommandResult("__MINI_SERVER_PID__=123\n", 0, 0),
+                    engine.CommandResult("__MINI_SERVER_READY__\n", 0, 0),
+                    engine.CommandResult(f"listening address=test scheduler={name}\n"
+                                         f"adaptive_warmup mode=fixed_duration configured_us={warmup}\n", 0, 0)]
+                with patch.object(engine, "observe", return_value=""):
+                    engine.start_server_quiet(remote, args, 12, "/tmp/test/server.pid", "test",
+                                              scheduler=name, ca_config=config)
+                command = remote.run.call_args_list[0].args[0]
+                if not warmup:
+                    self.assertNotIn("--ca-", command)
+                    self.assertNotIn("--adaptive-warmup-seconds", command)
+                    continue
+                for key, value in (("--scheduler", name), ("--adaptive-warmup-seconds", "1.200000"),
+                                   ("--ca-slack-pct", str(pct)), ("--ca-baseline-seconds", "17.000019"),
+                                   ("--ca-alpha-pct", "0"), ("--ca-cheap-price", "2"),
+                                   ("--ca-expensive-price", "7")):
+                    self.assertEqual(command.count(key), 1)
+                    self.assertIn(f"{key} {value} ", command)
+
+    def test_ca_defaults_and_rejected_options(self):
+        engine = load("ca_engine_test", SOURCE.with_name("压测_100MB_FCT.py"))
+        args = engine.parse_gx_args(["--schedulers", "ca_adaptive,ecf", "--iterations", "1"])
+        agg = [c for c in engine.build_test_plan(args) if c.mode == "agg" and c.phase == "measured"]
+        self.assertEqual([c.scheduler_label for c in agg], ["ca_adaptive-900ms-05pct", "ecf"])
+        remote = Mock()
+        remote.run.return_value = engine.CommandResult("  --scheduler NAME\n", 0, 0)
+        with self.assertRaisesRegex(RuntimeError, "ca_adaptive"):
+            engine.validate_server_scheduler_support(remote, args)
+        for options in (["--ca-slack-pct", "101"], ["--ca-alpha-pct", "-1"],
+                        ["--ca-cheap-price", "3"], ["--direction", "post"]):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                engine.parse_gx_args(["--scheduler", "ca_adaptive", *options])
+
     def test_copied_entry_reports_missing_dependency_then_runs_in_another_directory(self):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder) / "test"

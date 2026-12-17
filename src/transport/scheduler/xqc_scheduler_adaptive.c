@@ -92,6 +92,8 @@ typedef struct {
     uint64_t    selected_count;
     uint64_t    selected_bytes;
     uint64_t    primary_pick_count;
+    uint64_t    ca_cheap_pick_count;
+    uint64_t    ca_expensive_pick_count;
     uint64_t    probe_pick_count;
     uint64_t    cwnd_fallback_pick_count;
     uint64_t    reinject_fallback_pick_count;
@@ -148,6 +150,8 @@ typedef struct {
     xqc_usec_t                   diag_start_us;
     xqc_bool_t                   diag_emitted;
     uint64_t                     primary_pick_count;
+    uint64_t                     ca_cheap_pick_count;
+    uint64_t                     ca_expensive_pick_count;
     uint64_t                     probe_pick_count;
     uint64_t                     cwnd_fallback_pick_count;
     uint64_t                     reinject_fallback_pick_count;
@@ -279,6 +283,8 @@ xqc_adaptive_diag_reset(xqc_adaptive_scheduler_t *adaptive,
     adaptive->diag_emitted = XQC_FALSE;
     adaptive->pick_count = 0;
     adaptive->primary_pick_count = 0;
+    adaptive->ca_cheap_pick_count = 0;
+    adaptive->ca_expensive_pick_count = 0;
     adaptive->probe_pick_count = 0;
     adaptive->cwnd_fallback_pick_count = 0;
     adaptive->reinject_fallback_pick_count = 0;
@@ -309,6 +315,8 @@ xqc_adaptive_diag_reset(xqc_adaptive_scheduler_t *adaptive,
         state->selected_count = 0;
         state->selected_bytes = 0;
         state->primary_pick_count = 0;
+        state->ca_cheap_pick_count = 0;
+        state->ca_expensive_pick_count = 0;
         state->probe_pick_count = 0;
         state->cwnd_fallback_pick_count = 0;
         state->reinject_fallback_pick_count = 0;
@@ -358,6 +366,14 @@ xqc_adaptive_diag_record_pick(xqc_adaptive_scheduler_t *adaptive,
     state->selected_bytes += packet_size;
 
     switch (reason) {
+    case XQC_ADAPTIVE_PICK_CA_CHEAP:
+        adaptive->ca_cheap_pick_count++;
+        state->ca_cheap_pick_count++;
+        break;
+    case XQC_ADAPTIVE_PICK_CA_EXPENSIVE:
+        adaptive->ca_expensive_pick_count++;
+        state->ca_expensive_pick_count++;
+        break;
     case XQC_ADAPTIVE_PICK_WARMUP:
         adaptive->warmup_pick_count++;
         state->warmup_pick_count++;
@@ -1628,6 +1644,7 @@ xqc_adaptive_scheduler_conn_close_diag(void *scheduler,
            " primary=%" PRIu64 " final_probe_pct=%.1f min_probe_pct=%.1f"
            " max_probe_pct=%.1f picks_total=%" PRIu64
            " picks_primary=%" PRIu64 " picks_probe=%" PRIu64
+           " picks_ca_cheap=%" PRIu64 " picks_ca_expensive=%" PRIu64
            " picks_cwnd_fallback=%" PRIu64
            " picks_reinject_fallback=%" PRIu64
            " picks_warmup=%" PRIu64
@@ -1644,6 +1661,7 @@ xqc_adaptive_scheduler_conn_close_diag(void *scheduler,
            adaptive->probe_pct, adaptive->min_probe_pct,
            adaptive->max_probe_pct, adaptive->pick_count,
            adaptive->primary_pick_count, adaptive->probe_pick_count,
+           adaptive->ca_cheap_pick_count, adaptive->ca_expensive_pick_count,
            adaptive->cwnd_fallback_pick_count,
            adaptive->reinject_fallback_pick_count,
            adaptive->warmup_pick_count,
@@ -1729,6 +1747,7 @@ xqc_adaptive_scheduler_conn_close_diag(void *scheduler,
                " cwnd=%" PRIu64 " inflight=%u est_bw_Bps=%" PRIu64
                " delivery_ema_Bps=%.0f capacity_ema_Bps=%.0f score=%.0f"
                " picks_primary=%" PRIu64 " picks_probe=%" PRIu64
+               " picks_ca_cheap=%" PRIu64 " picks_ca_expensive=%" PRIu64
                " picks_cwnd_fallback=%" PRIu64
                " picks_reinject_fallback=%" PRIu64
                " picks_warmup=%" PRIu64
@@ -1746,6 +1765,8 @@ xqc_adaptive_scheduler_conn_close_diag(void *scheduler,
                state ? state->score : 0.0,
                state ? state->primary_pick_count : 0,
                state ? state->probe_pick_count : 0,
+               state ? state->ca_cheap_pick_count : 0,
+               state ? state->ca_expensive_pick_count : 0,
                state ? state->cwnd_fallback_pick_count : 0,
                state ? state->reinject_fallback_pick_count : 0,
                state ? state->warmup_pick_count : 0,

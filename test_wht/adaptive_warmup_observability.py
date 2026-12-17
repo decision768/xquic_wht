@@ -3,6 +3,10 @@ import argparse
 from collections import defaultdict
 import re
 
+ADAPTIVE_SCHEDULERS = ("adaptive", "adaptive-v2", "ca_adaptive")
+CA_DEFAULTS = dict(ca_baseline_us=17516950, ca_slack_pct=5, ca_alpha_pct=50,
+                   ca_cheap_price=1, ca_expensive_price=3)
+
 EVENTS = {"warmup_start", "warmup_end", "primary_select", "primary_change",
           "role_change", "control_update", "path_state_change", "path_map"}
 SCORE_FIELDS = ("score", "score_est_bw_Bps", "delivery_ema_Bps", "capacity_ema_Bps",
@@ -22,11 +26,48 @@ def seconds(value):
 def add_arguments(parser):
     parser.add_argument("--adaptive-warmup-seconds", type=seconds, default=None,
                         help="Adaptive发送端固定预热秒数，例如0.1、0.5、1；省略沿用原逻辑，与预跑轮数不同")
+    group = parser.add_argument_group("ca_adaptive（仅 GET 服务端，默认预热 0.9 秒）")
+    group.add_argument("--ca-baseline-seconds", type=seconds, help="基准 GET FCT 秒数，默认 17.516950")
+    group.add_argument("--ca-slack-pct", type=int, help="允许的 FCT 增幅百分比，默认 5")
+    group.add_argument("--ca-alpha-pct", type=int, help="节流百分比，默认 50，0 关闭节流")
+    group.add_argument("--ca-cheap-price", type=int, help="rmnet_data0 每 MiB 单价，默认 1")
+    group.add_argument("--ca-expensive-price", type=int, help="usb0 每 MiB 单价，默认 3")
+
+
+def ca_configuration(args, case=None):
+    """Resolve CLI defaults and optional per-case overrides in server units."""
+    values = {}
+    for key, default in CA_DEFAULTS.items():
+        value = getattr(case, key, None)
+        if value is None:
+            value = getattr(args, key, None)
+            if key == "ca_baseline_us" and getattr(args, "ca_baseline_seconds", None):
+                value = int(seconds(args.ca_baseline_seconds).replace(".", ""))
+        values[key] = default if value is None else value
+    if not 0 < values["ca_baseline_us"] <= (2**64 - 1) // 200:
+        raise ValueError("--ca-baseline-seconds 超出服务端范围")
+    if not all(0 <= values[key] <= 100 for key in ("ca_slack_pct", "ca_alpha_pct")):
+        raise ValueError("--ca-slack-pct 和 --ca-alpha-pct 必须在 0 到 100 之间")
+    if not 0 < values["ca_cheap_price"] < values["ca_expensive_price"] < 2**32:
+        raise ValueError("单价必须满足 0 < 低价 < 高价 ≤ 4294967295")
+    return values
+
+
+def ca_arguments(config):
+    if not config:
+        return []
+    whole, micros = divmod(config["ca_baseline_us"], 1000000)
+    result = ["--ca-baseline-seconds", f"{whole}.{micros:06d}"]
+    for key in ("ca_slack_pct", "ca_alpha_pct", "ca_cheap_price", "ca_expensive_price"):
+        result.extend(["--" + key.replace("_", "-"), str(config[key])])
+    return result
 
 
 def configuration(args, scheduler=None):
     value = getattr(args, "adaptive_warmup_seconds", None)
-    applicable = scheduler is None or scheduler in ("adaptive", "adaptive-v2")
+    if scheduler == "ca_adaptive" and value is None:
+        value = "0.900000"
+    applicable = scheduler is None or scheduler in ADAPTIVE_SCHEDULERS
     if value is None or not applicable:
         return dict(adaptive_warmup_seconds=None, adaptive_warmup_us=None,
                     warmup_mode="legacy_thresholds" if applicable else "not_applicable")
@@ -136,7 +177,7 @@ def enrich(tables, records, manifest):
             row["module"] = {"rmnet_data0": "5G1", "usb0": "5G2"}.get(interface, "UNKNOWN")
             row["mapping_basis"] = basis
             row["physical_interface_name"] = interface
-            if row.get("scheduler_name") in ("adaptive", "adaptive-v2"):
+            if row.get("scheduler_name") in ADAPTIVE_SCHEDULERS:
                 missing = [field for field in SCORE_FIELDS if row.get(field) is None]
                 row["adaptive_missing_fields"] = missing
                 row["adaptive_missing_reason"] = "legacy_log_or_unavailable_path_state" if missing else None
@@ -236,8 +277,8 @@ def enrich(tables, records, manifest):
             summary["adaptive_observation_missing"].append("body_period_hol_union_mismatch")
         if summary["get_fct_us"] is None and meta.get("direction") == "get":
             summary["adaptive_observation_missing"].append("get_fct_application_record")
-        adaptive_sender = meta.get("scheduler") in ("adaptive", "adaptive-v2") or any(
-            r.get("scheduler_name") in ("adaptive", "adaptive-v2") for r in sender_rows)
+        adaptive_sender = meta.get("scheduler") in ADAPTIVE_SCHEDULERS or any(
+            r.get("scheduler_name") in ADAPTIVE_SCHEDULERS for r in sender_rows)
         if adaptive_sender and meta.get("mode") == "agg":
             if not final:
                 summary["adaptive_observation_missing"].append("warmup_end_or_connection_state")

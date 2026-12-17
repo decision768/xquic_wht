@@ -199,6 +199,9 @@ ca_tick(xqc_ca_state_t *s, xqc_path_ctx_t *paths[2], uint64_t now)
     s->tick_us = now;
     int had_opportunity = s->low_opportunity;
     s->low_opportunity = 0;
+    /* A zero cap deliberately silences the expensive path. Only the active
+     * cost interval may reuse its last unrestricted estimate. */
+    int high_paused = s->mode == CA_COST && s->target_wire == 0;
     int ready = 1;
     for (int i = 0; i < 2; ++i) {
         xqc_ca_path_t *p = &s->path[i];
@@ -226,7 +229,9 @@ ca_tick(xqc_ca_state_t *s, xqc_path_ctx_t *paths[2], uint64_t now)
         p->fresh = fresh;
         p->share_base = fresh;
         if (p->samples < CA_MIN_SAMPLES || !p->last_sample_us
-            || now - p->last_sample_us > CA_STALE_US) { ready = 0; }
+            || (now - p->last_sample_us > CA_STALE_US && !(i == 1 && high_paused))) {
+            ready = 0;
+        }
     }
     if (init) { return; }
     s->next = (s->next + 1) % CA_HISTORY;
@@ -250,11 +255,8 @@ ca_tick(xqc_ca_state_t *s, xqc_path_ctx_t *paths[2], uint64_t now)
         ca_stop(s, "behind");
         return;
     }
-    /* Recheck progress even on a missed report, but never count it twice. */
-    if (s->report_used == s->elapsed) {
-        s->streak = 0;
-        return;
-    }
+    /* A missed report must not bypass the safety checks or the refresh timer. */
+    int new_report = s->report_used != s->elapsed;
     s->report_used = s->elapsed;
     s->required = (s->size - s->received) * CA_USEC / (s->deadline - t);
     double sigma;
@@ -271,16 +273,28 @@ ca_tick(xqc_ca_state_t *s, xqc_path_ctx_t *paths[2], uint64_t now)
         return;
     }
     double spare = s->cheap_safe + s->expensive_capacity - s->required;
-    if (spare <= 0 || s->cheap_safe <= 0 || high <= 0
+    if (spare <= 0 || s->cheap_safe <= 0 || (!high_paused && high <= 0)
         || (s->mode == CA_COST && high < 0.8 * s->target_wire * s->efficiency)) {
         ca_stop(s, "capacity");
         return;
+    }
+    double target = s->expensive_capacity - spare * s->config.alpha_pct / 100.0;
+    if (high_paused && target > 0) {
+        /* Demand returned. Relearn the idle path before limiting it again. */
+        ca_stop(s, "resume_high");
+        return;
+    }
+    if (!new_report) {
+        s->streak = 0;
+        /* Never enter cost mode or tighten a cap on repeated feedback. */
+        if (s->mode != CA_COST || target <= s->target_wire * s->efficiency) {
+            return;
+        }
     }
     if (s->mode != CA_COST && ++s->streak < CA_ENTER_TICKS) {
         s->reason = "qualifying";
         return;
     }
-    double target = s->expensive_capacity - spare * s->config.alpha_pct / 100.0;
     if (target < 0) { target = 0; }
     s->cheap_share = s->cheap_safe / (s->cheap_safe + target);
     s->target_wire = target / s->efficiency;
