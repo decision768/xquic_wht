@@ -270,7 +270,10 @@ void xqc_arrival_frame_written(xqc_stream_t *stream,xqc_packet_out_t *packet_out
         if (f->ps_is_used && f->ps_stream_id == stream->stream_id
             && f->ps_offset + f->ps_length == stream->stream_send_offset + written)
         {
-            int body = stream->arrival && stream->arrival_writing_body && written;
+            int body = stream->arrival_writing_body && written && (stream->arrival
+                || (stream->stream_conn->scheduler_callback
+                    && stream->stream_conn->scheduler_callback->xqc_scheduler_init
+                        == xqc_ca_adaptive_scheduler_cb.xqc_scheduler_init));
             f->ps_arrival_body = f->ps_offset < stream->stream_send_offset
                 ? (f->ps_arrival_body && body) : body;
         }

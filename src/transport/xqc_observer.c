@@ -1,5 +1,6 @@
 #include "src/transport/xqc_observer.h"
 #include "src/transport/xqc_conn.h"
+#include "src/transport/scheduler/xqc_scheduler_ca_adaptive.h"
 #include "src/transport/xqc_stream.h"
 #include "src/transport/xqc_send_ctl.h"
 #include "src/transport/xqc_send_queue.h"
@@ -28,7 +29,7 @@ observer_conn(xqc_engine_t *engine, const xqc_cid_t *cid)
 void
 xqc_observer_on_packet_sent(xqc_send_ctl_t *ctl, const xqc_packet_out_t *packet)
 {
-    if (!ctl->ctl_conn->observer) { return; }
+    if (!ctl->ctl_conn->observer && !xqc_ca_state(ctl->ctl_conn)) { return; }
     uint64_t payload = 0;
     for (unsigned f = 0; f < XQC_MAX_STREAM_FRAME_IN_PO; ++f) {
         const xqc_po_stream_frame_t *frame = &packet->po_stream_frames[f];
@@ -756,7 +757,7 @@ xqc_observer_role(xqc_connection_t *conn, int valid, uint64_t primary,
         const char *scheduler_name = conn->scheduler_callback
             && conn->scheduler_callback->xqc_scheduler_get_path
                 == xqc_adaptive_v2_scheduler_cb.xqc_scheduler_get_path
-            ? "adaptive-v2" : "adaptive";
+            ? "adaptive-v2" : (xqc_ca_state(conn) ? "ca_adaptive" : "adaptive");
         snprintf(body, sizeof(o->body_record),
             "\"scheduler_name\":\"%s\",\"role_epoch\":%"PRIu64",\"primary_valid\":%s,\"old_primary_path_id\":%s,"
             "\"primary_path_id\":%s,\"secondary_path_id\":%s,"

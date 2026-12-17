@@ -1,4 +1,5 @@
 #include "src/transport/scheduler/xqc_scheduler_adaptive_v2.h"
+#include "src/transport/scheduler/xqc_scheduler_ca_adaptive.h"
 /**
  * @copyright Copyright (c) 2022, Alibaba Group Holding Limited
  */
@@ -980,6 +981,10 @@ xqc_send_ctl_on_packet_sent(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc_
 
     send_ctl->ctl_bytes_send += packet_out->po_enc_size;
     xqc_observer_on_packet_sent(send_ctl, packet_out);
+    xqc_ca_state_t *ca = xqc_ca_state(send_ctl->ctl_conn);
+    if (ca && send_ctl->ctl_path) {
+        xqc_ca_sent(ca, send_ctl->ctl_path->path_id, packet_out->po_enc_size, now);
+    }
     if (packet_out->po_flag & XQC_POF_REINJECTED_REPLICA) {
         send_ctl->ctl_reinjected_bytes_send += packet_out->po_enc_size;
     }
@@ -1378,6 +1383,9 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
         xqc_usec_t now = ack_recv_time;
         xqc_sample_type_t sample_type = xqc_generate_sample(&send_ctl->sampler, send_ctl, ack_recv_time);
         xqc_send_ctl_diag_record_sample(send_ctl, sample_type);
+        if (sample_type == XQC_RATE_SAMPLE_VALID) {
+            xqc_ca_rate_sample(send_ctl, ack_recv_time);
+        }
 
         /* Make sure that we do not call BBR with a invalid sampler. */
         if (sample_type == XQC_RATE_SAMPLE_VALID) {
@@ -1445,6 +1453,9 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
     } else if (send_ctl->ctl_cong_callback->xqc_cong_ctl_on_ack_multiple_pkts) {
         xqc_sample_type_t sample_type = xqc_generate_sample(&send_ctl->sampler, send_ctl, ack_recv_time);
         xqc_send_ctl_diag_record_sample(send_ctl, sample_type);
+        if (sample_type == XQC_RATE_SAMPLE_VALID) {
+            xqc_ca_rate_sample(send_ctl, ack_recv_time);
+        }
         /* Currently, this is only the case for Copa. */
         if (sample_type != XQC_RATE_SAMPLE_ACK_NOTHING) {
             send_ctl->ctl_cong_callback->xqc_cong_ctl_on_ack_multiple_pkts(send_ctl->ctl_cong, &send_ctl->sampler);

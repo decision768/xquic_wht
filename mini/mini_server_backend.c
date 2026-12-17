@@ -442,6 +442,9 @@ mini_backend_server_apply_config(xqc_mini_svr_args_t *args,
     }
     args->observer_config = config->observer;
     args->quic_cfg.adaptive_warmup_us = config->adaptive_warmup_us;
+    if (xqc_ca_config_valid(&config->ca_config)) {
+        args->quic_cfg.ca_config = config->ca_config;
+    }
     args->arrival_config = config->arrival_config;
     args->stream_api_enabled = config->stream_mode != 0;
     if (config->has_zlog) {

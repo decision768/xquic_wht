@@ -3314,6 +3314,8 @@ xqc_mini_cli_prepare_transfer(xqc_mini_cli_user_conn_t *user_conn,
     user_conn->download_last_body_time = 0;
     user_conn->download_get_submitted = 0;
     user_conn->download_first_get_submit_us = 0;
+    user_conn->ca_feedback = 0;
+    user_conn->ca_report_us = 0;
     user_conn->download_last_body_us = 0;
     user_conn->download_write_error = 0;
     user_conn->transfer_finished = 0;

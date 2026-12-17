@@ -71,6 +71,10 @@ XQUIC_VERS_1.0 {
         xqc_minrtt_scheduler_cb;
         xqc_original_minrtt_scheduler_cb;
         xqc_adaptive_v2_scheduler_cb;
+        xqc_ca_adaptive_scheduler_cb;
+        xqc_ca_begin_get;
+        xqc_ca_report_get;
+        xqc_h3_conn_get_xqc_conn;
         xqc_arrival_config_init;
         xqc_arrival_config_validate;
         xqc_arrival_config_option;

@@ -286,6 +286,7 @@ set(
     "src/transport/scheduler/xqc_scheduler_bandwidth.c"
     "src/transport/scheduler/xqc_scheduler_fastprobe.c"
     "src/transport/scheduler/xqc_scheduler_adaptive.c"
+    "src/transport/scheduler/xqc_scheduler_ca_adaptive.c"
     "src/transport/scheduler/xqc_scheduler_adaptive_v2.c"
     "src/transport/scheduler/adaptive_arrival_predictor.c"
     "src/transport/scheduler/xqc_scheduler_go_rand.c"

@@ -1,6 +1,7 @@
 #ifndef NETINS_UDP_API_H
 #define NETINS_UDP_API_H
 #include <xquic/xqc_adaptive_arrival.h>
+#include <xquic/xqc_ca_adaptive.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -108,7 +109,8 @@ typedef enum netins_udp_scheduler_e {
     NETINS_UDP_SCHEDULER_BLEST = 14,
     NETINS_UDP_SCHEDULER_ECF = 15,
     NETINS_UDP_SCHEDULER_ORIGINAL_MINRTT = 16,
-    NETINS_UDP_SCHEDULER_ADAPTIVE_V2 = 17
+    NETINS_UDP_SCHEDULER_ADAPTIVE_V2 = 17,
+    NETINS_UDP_SCHEDULER_CA_ADAPTIVE = 18
 } netins_udp_scheduler_t;
 
 typedef enum netins_udp_congestion_control_e {
@@ -142,7 +144,8 @@ typedef enum netins_udp_opt_e {
      * positive values select a fixed warmup duration for adaptive/adaptive-v2.
      * Set on the sender before connect/listen (GET: server; POST: client).
      */
-    NETINS_UDP_OPT_ADAPTIVE_WARMUP_US = 16
+    NETINS_UDP_OPT_ADAPTIVE_WARMUP_US = 16,
+    NETINS_UDP_OPT_CA_CONFIG = 17
 } netins_udp_opt_t;
 
 /* Independent observer configuration. Existing API v1 structures are unchanged. */

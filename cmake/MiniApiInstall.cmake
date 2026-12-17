@@ -9,6 +9,13 @@ if(XQC_ENABLE_MINI_API)
 
     install(FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/include/xquic/netins_udp.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/xquic/xqc_ca_adaptive.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/xquic/xqc_adaptive_arrival.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/xquic/xquic.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/xquic/xquic_typedef.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/xquic/xqc_errno.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/xquic/xqc_configure.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/xquic/xqc_observer_clock.h"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/xquic"
         COMPONENT mini_api)
 

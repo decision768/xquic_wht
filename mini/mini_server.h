@@ -8,6 +8,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <xquic/xquic.h>
+#include <xquic/xqc_ca_adaptive.h>
 #include "mini_observer.h"
 #include <event2/event.h>
 #include <xquic/xqc_http3.h>
@@ -69,6 +70,7 @@ typedef struct xqc_mini_svr_quic_config_s
     int         mp_diag;
     uint32_t    mp_diag_interval_ms;
     uint64_t    adaptive_warmup_us;
+    xqc_ca_config_t ca_config;
 
     /* congestion control */
     CC_TYPE     cc;             // cc algrithm, bbr/cubic

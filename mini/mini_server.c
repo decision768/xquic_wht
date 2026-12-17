@@ -123,6 +123,7 @@ xqc_mini_svr_load_config_file(xqc_mini_svr_args_t *args, const char *path)
                 || strcmp(value, "fastprobe10") == 0
                 || strcmp(value, "fastprobe20") == 0
                 || strcmp(value, "fastonly") == 0
+                || strcmp(value, "ca_adaptive") == 0
                 || strcmp(value, "adaptive-v2") == 0
                 || strcmp(value, "adaptive") == 0) {
                 memset(args->quic_cfg.mp_sched, 0, sizeof(args->quic_cfg.mp_sched));
@@ -268,6 +269,7 @@ xqc_mini_svr_init_args(xqc_mini_svr_args_t *args)
     args->quic_cfg.mp_diag = 1;
     args->quic_cfg.mp_diag_interval_ms = 250;
     args->quic_cfg.adaptive_warmup_us = 0;
+    args->quic_cfg.ca_config = (xqc_ca_config_t)XQC_CA_DEFAULT_CONFIG;
     strncpy(args->quic_cfg.ciphers, XQC_TLS_CIPHERS, CIPHER_SUIT_LEN - 1);
     strncpy(args->quic_cfg.groups, XQC_TLS_GROUPS, TLS_GROUPS_LEN - 1);
 
@@ -563,6 +565,7 @@ xqc_mini_svr_resolve_sched_name(xqc_mini_svr_args_t *args)
         || strcmp(requested, "fastprobe10") == 0
         || strcmp(requested, "fastprobe20") == 0
         || strcmp(requested, "fastonly") == 0
+        || strcmp(requested, "ca_adaptive") == 0
         || strcmp(requested, "adaptive-v2") == 0
         || strcmp(requested, "adaptive") == 0
         || strcmp(requested, "peekaboo") == 0
@@ -616,6 +619,9 @@ xqc_mini_svr_get_sched_cb(xqc_mini_svr_args_t *args)
     else if(strcmp(resolved, "fastonly") == 0){
         sched = xqc_fastonly_scheduler_cb;
     }
+    else if (strcmp(resolved, "ca_adaptive") == 0) {
+        sched = xqc_ca_adaptive_scheduler_cb;
+    }
     else if (strcmp(resolved, "adaptive-v2") == 0) {
         sched = xqc_adaptive_v2_scheduler_cb;
     }
@@ -664,6 +670,7 @@ xqc_mini_svr_init_conn_settings(xqc_engine_t *engine, xqc_mini_svr_args_t *args)
         .init_idle_time_out = 60000,
         .enable_multipath = args->quic_cfg.multipath,
         .scheduler_callback = sched,
+        .max_datagram_frame_size = !strcmp(resolved_sched, "ca_adaptive") ? 128 : 0,
         .scheduler_params = {
             .pto_cnt_thr = SERVER_PATH_QUALITY_PTO_THRESHOLD,
             .mp_diag_enabled = args->quic_cfg.mp_diag,

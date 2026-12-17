@@ -2199,6 +2199,20 @@ xqc_mini_svr_send_response(xqc_mini_svr_user_stream_t *user_stream)
         user_stream->response_content_type = content_type;
     }
 
+    /* Only the discovery stream opts the peer into CA progress feedback. */
+    int ca_feedback = 0;
+    if (!user_stream->header_sent && user_stream->method == REQUEST_METHOD_GET
+        && user_stream->stream_index == 0 && user_stream->response_status == 200
+        && user_stream->use_file_response)
+    {
+        xqc_mini_svr_user_conn_t *c = xqc_mini_svr_get_conn_from_request(user_stream);
+        if (c && c->h3_conn) {
+            ca_feedback = xqc_ca_begin_get(xqc_h3_conn_get_xqc_conn(c->h3_conn),
+                xqc_h3_stream_id(user_stream->h3_request), user_stream->total_file_size,
+                &c->ctx->args->quic_cfg.ca_config);
+        }
+    }
+
     /* response header buf list */
     char response_total_length[32] = {0};
     xqc_http_header_t rsp_hdr[] = {
@@ -2225,13 +2239,17 @@ xqc_mini_svr_send_response(xqc_mini_svr_user_stream_t *user_stream)
             .value = {.iov_base = response_total_length, .iov_len = 0},
             .flags = 0,
         },
+        {
+            .name = {.iov_base = "x-ca-progress", .iov_len = sizeof("x-ca-progress") - 1},
+            .value = {.iov_base = "1", .iov_len = 1},
+        },
     };
     size_t rsp_hdr_cnt = 3;
     if (user_stream->method == REQUEST_METHOD_GET) {
         snprintf(response_total_length, sizeof(response_total_length), "%zu",
             user_stream->total_file_size);
         rsp_hdr[3].value.iov_len = strlen(response_total_length);
-        rsp_hdr_cnt = 4;
+        rsp_hdr_cnt = ca_feedback ? 5 : 4;
     }
 
     /* response header */

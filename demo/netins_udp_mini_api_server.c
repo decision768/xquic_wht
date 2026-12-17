@@ -22,6 +22,8 @@ typedef struct server_options_s {
     uint32_t max_connections;
     uint16_t port;
     uint64_t adaptive_warmup_us;
+    xqc_ca_config_t ca;
+    int ca_supplied;
     netins_udp_observer_config_t observer;
     xqc_arrival_config_t arrival;
     int log_level;
@@ -47,7 +49,13 @@ usage(const char *program)
         "  --max-connections N     Connections to serve (default 1)\n"
         "  --version               Print experiment version and exit\n"
         "  --scheduler NAME        Sender scheduler, including original_minrtt, peekaboo, blest and ecf (default adaptive)\n"
-        "  --adaptive-warmup-seconds SEC  Fixed adaptive/adaptive-v2 warmup, e.g. 0.1 or 1; default legacy 0.5--0.8 s\n"
+        "  --adaptive-warmup-seconds SEC  Fixed warmup (ca_adaptive default 0.9 s)\n"
+        "  --scheduler ca_adaptive  Cost-aware GET sender. Optional settings:\n"
+        "  --ca-baseline-seconds SEC  Prior original_minrtt mean GET FCT (17.516950)\n"
+        "  --ca-slack-pct N        Allowed mean FCT increase in percent (5)\n"
+        "  --ca-alpha-pct N        Fraction of surplus to trim, 0..100 (50)\n"
+        "  --ca-cheap-price N      Price per MiB on rmnet_data0 (1)\n"
+        "  --ca-expensive-price N  Price per MiB on usb0 (3)\n"
         "  --adaptive-arrival-mode off|shadow|enforce  (default off)\n"
         "  --adaptive-arrival-KEY VALUE  Configure any arrival v1 field (use underscores)\n"
         "  --log-level N           0=debug, 1=info, 2=warn, 3=error (default 0)\n"
@@ -92,6 +100,7 @@ parse_scheduler(const char *name, int *out)
         {"fastprobe20", NETINS_UDP_SCHEDULER_FASTPROBE20},
         {"fastonly", NETINS_UDP_SCHEDULER_FASTONLY},
         {"adaptive", NETINS_UDP_SCHEDULER_ADAPTIVE},
+        {"ca_adaptive", NETINS_UDP_SCHEDULER_CA_ADAPTIVE},
         {"adaptive-v2", NETINS_UDP_SCHEDULER_ADAPTIVE_V2},
         {"peekaboo", NETINS_UDP_SCHEDULER_PEEKABOO},
         {"blest", NETINS_UDP_SCHEDULER_BLEST},
@@ -131,6 +140,7 @@ parse_args(int argc, char **argv, server_options_t *options)
     xqc_arrival_config_init(&options->arrival);
     options->scheduler = NETINS_UDP_SCHEDULER_ADAPTIVE;
     options->scheduler_name = "adaptive";
+    options->ca = (xqc_ca_config_t)XQC_CA_DEFAULT_CONFIG;
     options->max_connections = 1;
     options->log_level = NETINS_UDP_LOG_DEBUG;
 
@@ -156,6 +166,20 @@ parse_args(int argc, char **argv, server_options_t *options)
             strcpy(key, argv[i] + 19);
             for (char *p = key; *p; ++p) if (*p == '-') *p = '_';
             if (need_value(argc, argv, &i, &value) || xqc_arrival_config_option(&options->arrival, key, value)) return -1;
+        } else if (strncmp(argv[i], "--ca-", 5) == 0) {
+            const char *key = argv[i];
+            options->ca_supplied = 1;
+            if (need_value(argc, argv, &i, &value) != 0) { return -1; }
+            if (!strcmp(key, "--ca-baseline-seconds")) {
+                if (netins_udp_parse_seconds_us(value, &options->ca.baseline_us)) { return -1; }
+            } else {
+                if (*value == '-' || parse_u32(value, UINT32_MAX, &number)) { return -1; }
+                if (!strcmp(key, "--ca-slack-pct")) { options->ca.slack_pct = number; }
+                else if (!strcmp(key, "--ca-alpha-pct")) { options->ca.alpha_pct = number; }
+                else if (!strcmp(key, "--ca-cheap-price")) { options->ca.cheap_price = number; }
+                else if (!strcmp(key, "--ca-expensive-price")) { options->ca.expensive_price = number; }
+                else { return -1; }
+            }
         } else if (strcmp(argv[i], "--adaptive-warmup-seconds") == 0) {
             if (need_value(argc, argv, &i, &value) != 0
                 || netins_udp_parse_seconds_us(value, &options->adaptive_warmup_us) != 0)
@@ -239,11 +263,18 @@ parse_args(int argc, char **argv, server_options_t *options)
 
     int has_certificate = options->certificate_file != NULL;
     int has_private_key = options->private_key_file != NULL;
+    if (options->scheduler == NETINS_UDP_SCHEDULER_CA_ADAPTIVE) {
+        if (!xqc_ca_config_valid(&options->ca)) { return -1; }
+        if (!options->adaptive_warmup_us) { options->adaptive_warmup_us = 900000; }
+    } else if (options->ca_supplied) {
+        return -1;
+    }
     if (options->adaptive_warmup_us
+        && options->scheduler != NETINS_UDP_SCHEDULER_CA_ADAPTIVE
         && options->scheduler != NETINS_UDP_SCHEDULER_ADAPTIVE
         && options->scheduler != NETINS_UDP_SCHEDULER_ADAPTIVE_V2)
     {
-        fprintf(stderr, "--adaptive-warmup-seconds requires --scheduler adaptive or adaptive-v2\n");
+        fprintf(stderr, "--adaptive-warmup-seconds requires --scheduler adaptive, adaptive-v2 or ca_adaptive\n");
         return -1;
     }
     return xqc_arrival_config_validate(&options->arrival) == 0
@@ -291,6 +322,10 @@ configure_server(netins_udp_t *server, const server_options_t *options)
     netins_udp_zlog_config_t zlog = NETINS_UDP_ZLOG_CONFIG_INITIALIZER;
     netins_udp_tls_config_t tls = NETINS_UDP_TLS_CONFIG_INITIALIZER;
     int scheduler = options->scheduler;
+
+    if (scheduler == NETINS_UDP_SCHEDULER_CA_ADAPTIVE
+        && netins_udp_set_opt(server, NETINS_UDP_OPT_CA_CONFIG,
+            &options->ca, sizeof(options->ca)) != 0) { return -1; }
 
     if (netins_udp_set_opt(server, NETINS_UDP_OPT_ADAPTIVE_WARMUP_US,
             &options->adaptive_warmup_us, sizeof(options->adaptive_warmup_us)) != 0) { return -1; }

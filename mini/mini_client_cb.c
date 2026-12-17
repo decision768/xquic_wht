@@ -1,4 +1,5 @@
 #include <xquic/xqc_observer_clock.h>
+#include <xquic/xqc_ca_adaptive.h>
 /**
  * @file mini_server_cb.c contains callbacks definitions for mini_server, including:
  * 1. engine callbacks
@@ -562,6 +563,30 @@ xqc_mini_cli_read_get_confirmation(xqc_mini_cli_user_stream_t *stream,
     return XQC_OK;
 }
 
+/* A lost progress report is superseded by the next cumulative report.
+ * Never substitute the slot index for the physical interface's current path ID. */
+static void
+mini_ca_report(xqc_mini_cli_user_conn_t *c)
+{
+    uint64_t now = c->download_last_body_us;
+    if (!c->ca_feedback || !c->h3_conn || !c->download_first_get_submit_us
+        || now <= c->download_first_get_submit_us
+        || (now - c->ca_report_us < XQC_CA_REPORT_US
+            && c->download_received_bytes < c->download_expected_bytes)) {
+        return;
+    }
+    c->ca_report_us = now;
+    uint64_t cheap = UINT64_MAX, costly = UINT64_MAX;
+    for (int i = 0; i < MAX_PATH_CNT; ++i) {
+        xqc_mini_cli_user_path_t *p = &c->paths[i];
+        if (!p->is_active || p->disabled_for_session || p->fd < 0) { continue; }
+        if (!strcmp(p->interface_name, "rmnet_data0")) { cheap = p->path_id; }
+        if (!strcmp(p->interface_name, "usb0")) { costly = p->path_id; }
+    }
+    xqc_ca_report_get(xqc_h3_conn_get_xqc_conn(c->h3_conn), c->ca_stream_id,
+        now - c->download_first_get_submit_us, c->download_received_bytes, cheap, costly);
+}
+
 int
 xqc_mini_cli_h3_request_read_notify(xqc_h3_request_t *h3_request, 
     xqc_request_notify_flag_t flag, void *h3s_user_data)
@@ -590,6 +615,7 @@ xqc_mini_cli_h3_request_read_notify(xqc_h3_request_t *h3_request,
         int status_code = 0;
         int status_present = 0;
         int content_length_present = 0;
+        int ca_requested = 0;
         int total_length_present = 0;
         size_t parsed_content_length = 0;
         size_t parsed_total_length = 0;
@@ -600,7 +626,10 @@ xqc_mini_cli_h3_request_read_notify(xqc_h3_request_t *h3_request,
                 (char *)header->name.iov_base,
                 (int)header->value.iov_len,
                 (char *)header->value.iov_base);
-            if (xqc_mini_cli_header_name_is(header, ":status")) {
+            if (xqc_mini_cli_header_name_is(header, "x-ca-progress")) {
+                ca_requested = header->value.iov_len == 1
+                    && !memcmp(header->value.iov_base, "1", 1);
+            } else if (xqc_mini_cli_header_name_is(header, ":status")) {
                 char status_buf[4] = {0};
                 if (status_present || header->value.iov_len != 3) {
                     xqc_mini_cli_set_transfer_error(user_conn, EPROTO);
@@ -698,6 +727,10 @@ xqc_mini_cli_h3_request_read_notify(xqc_h3_request_t *h3_request,
                 return XQC_ERROR;
             }
 
+            if (ca_requested && user_stream->stream_index == 0) {
+                user_conn->ca_stream_id = xqc_h3_stream_id(h3_request);
+                user_conn->ca_feedback = 1;
+            }
             /* POST response length describes its acknowledgement, not the file.
              * Resolve GET metadata only after all response range checks pass. */
             xqc_observer_bind(user_conn->ctx->engine, &user_conn->cid,
@@ -823,6 +856,7 @@ xqc_mini_cli_h3_request_read_notify(xqc_h3_request_t *h3_request,
                 user_conn->download_last_body_us = xqc_observer_clock_us();
             }
             user_conn->download_received_bytes += (size_t)read;
+            if (read > 0 && user_conn->ca_feedback) { mini_ca_report(user_conn); }
             xqc_observer_body(user_conn->ctx->engine, &user_conn->cid,
                 xqc_h3_stream_id(h3_request), (uint64_t)read);
             if (user_conn->download_expected_bytes > 0) {

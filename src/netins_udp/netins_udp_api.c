@@ -292,6 +292,8 @@ netins_udp_scheduler_name(int scheduler)
         return "fastprobe";
     case NETINS_UDP_SCHEDULER_ADAPTIVE:
         return "adaptive";
+    case NETINS_UDP_SCHEDULER_CA_ADAPTIVE:
+        return "ca_adaptive";
     case NETINS_UDP_SCHEDULER_ADAPTIVE_V2:
         return "adaptive-v2";
     case NETINS_UDP_SCHEDULER_FASTPROBE5:
@@ -433,6 +435,18 @@ netins_udp_set_opt(netins_udp_t *handle, int option,
     }
 
     switch (option) {
+    case NETINS_UDP_OPT_CA_CONFIG: {
+        xqc_ca_config_t ca;
+        if (!value || value_len != sizeof(ca)) {
+            return netins_udp_set_error(handle, EINVAL, "expected ca_adaptive configuration");
+        }
+        memcpy(&ca, value, sizeof(ca));
+        if (!xqc_ca_config_valid(&ca)) {
+            return netins_udp_set_error(handle, EINVAL, "invalid ca_adaptive configuration");
+        }
+        handle->backend_config.ca_config = ca;
+        break;
+    }
     case NETINS_UDP_OPT_ADAPTIVE_WARMUP_US:
         if (value == NULL || value_len != sizeof(uint64_t)) {
             return netins_udp_set_error(handle, EINVAL,

@@ -120,6 +120,7 @@ typedef struct mini_backend_config_s {
     int stream_mode;
     xqc_arrival_config_t arrival_config;
     uint64_t adaptive_warmup_us;
+    xqc_ca_config_t ca_config;
 } mini_backend_config_t;
 
 typedef struct mini_backend_stream_config_s {

@@ -1,6 +1,7 @@
 #include "src/transport/scheduler/xqc_scheduler_adaptive_v2.h"
 #include <xquic/xqc_observer_clock.h>
 #include "src/transport/scheduler/xqc_scheduler_adaptive.h"
+#include "xqc_scheduler_ca_adaptive.h"
 #include "src/transport/scheduler/xqc_scheduler_common.h"
 #include "src/transport/xqc_multipath.h"
 #include "src/transport/xqc_packet_out.h"
@@ -48,6 +49,9 @@ typedef enum {
     XQC_ADAPTIVE_PICK_BEST_FALLBACK,
     XQC_ADAPTIVE_PICK_SINGLE,
     XQC_ADAPTIVE_PICK_ORIGINAL,
+    XQC_ADAPTIVE_PICK_CA_CHEAP,
+    XQC_ADAPTIVE_PICK_CA_EXPENSIVE,
+    XQC_ADAPTIVE_PICK_COUNT,
 } xqc_adaptive_pick_reason_t;
 
 typedef struct {
@@ -83,8 +87,8 @@ typedef struct {
     unsigned    diag_lost_base;
     uint64_t    observer_evaluation_us, observer_packet_bytes;
     int         observer_block_reason, observer_check_cwnd, observer_reinject_excluded;
-    uint64_t    observer_reason_count[9];
-    uint64_t    observer_reason_bytes[9];
+    uint64_t    observer_reason_count[XQC_ADAPTIVE_PICK_COUNT];
+    uint64_t    observer_reason_bytes[XQC_ADAPTIVE_PICK_COUNT];
     uint64_t    selected_count;
     uint64_t    selected_bytes;
     uint64_t    primary_pick_count;
@@ -165,8 +169,8 @@ typedef struct {
     double                       min_probe_pct;
     double                       max_probe_pct;
     int                          observer_enabled;
-    uint64_t                     observer_reason_count[9];
-    uint64_t                     observer_reason_bytes[9];
+    uint64_t                     observer_reason_count[XQC_ADAPTIVE_PICK_COUNT];
+    uint64_t                     observer_reason_bytes[XQC_ADAPTIVE_PICK_COUNT];
     uint64_t                     observer_no_sendable_calls;
     uint64_t                     observer_reinject_bytes;
     uint64_t                     observer_real_bytes;
@@ -187,6 +191,22 @@ typedef struct {
     uint64_t                     fallback_real_inflight;
     uint64_t                     fallback_scheduled_reservation;
 } xqc_adaptive_scheduler_t;
+
+/* Retain Adaptive as the first member so its original callback, diagnostics,
+ * warmup and role tracking work without a second copy of the algorithm. */
+typedef struct {
+    xqc_adaptive_scheduler_t base;
+    xqc_ca_state_t ca;
+} xqc_ca_scheduler_t;
+
+xqc_ca_state_t *
+xqc_ca_state(xqc_connection_t *conn)
+{
+    if (!conn || !conn->scheduler_callback || !conn->scheduler
+        || conn->scheduler_callback->xqc_scheduler_init
+            != xqc_ca_adaptive_scheduler_cb.xqc_scheduler_init) { return NULL; }
+    return &((xqc_ca_scheduler_t *)conn->scheduler)->ca;
+}
 
 static size_t
 xqc_adaptive_scheduler_size(void)
@@ -327,7 +347,7 @@ xqc_adaptive_diag_record_pick(xqc_adaptive_scheduler_t *adaptive,
 
     xqc_adaptive_path_state_t *state = selected->state;
     adaptive->pick_count++;
-    if (adaptive->observer_enabled && (unsigned)reason < 9) {
+    if (adaptive->observer_enabled && (unsigned)reason < XQC_ADAPTIVE_PICK_COUNT) {
         adaptive->observer_reason_count[reason]++;
         state->observer_reason_count[reason]++;
         state->observer_reason_bytes[reason] += packet_size;
@@ -1243,6 +1263,8 @@ xqc_adaptive_get_path_core(void *scheduler, xqc_connection_t *conn,
         check_cwnd, reinject, candidates, standby, &original_path,
         &has_active, &has_sendable, now);
 
+    xqc_ca_state_t *ca = xqc_ca_state(conn);
+    if (ca && ca->unavailable && count != 2 && !reinject) { ca->unavailable(ca); }
     int arrival_v2 = conn->scheduler_callback->xqc_scheduler_get_path == xqc_adaptive_v2_scheduler_cb.xqc_scheduler_get_path;
     if (arrival_v2 && !reinject) {
         uint64_t secondary = count == 2 ? (candidates[0].path_id == adaptive->primary_path_id
@@ -1418,9 +1440,26 @@ xqc_adaptive_get_path_core(void *scheduler, xqc_connection_t *conn,
                 ? candidates[1].path_id : candidates[0].path_id) : UINT64_MAX;
             xqc_arrival_roles(conn, adaptive->primary_path_id, secondary, count == 2 && adaptive->primary_valid, now);
         }
-        selected = xqc_adaptive_pick_bulk(adaptive, candidates, count,
-            packet_size, &intentionally_blocked, &pick_reason, conn, packet_out, reinject, now,
-            conn->scheduler_callback->xqc_scheduler_get_path == xqc_adaptive_v2_scheduler_cb.xqc_scheduler_get_path);
+        xqc_ca_action_t action = CA_PASS;
+        if (ca && ca->pick && count == 2 && !reinject && check_cwnd && packet_out) {
+            action = ca->pick(ca, conn, candidates[0].path, candidates[0].can_send,
+                candidates[1].path, candidates[1].can_send, packet_out, now);
+        }
+        if (action == CA_WAIT) {
+            /* The ordinary queue head remains queued. A timer or an ACK retries
+             * it. This is neither a cwnd block nor a best-path fallback. */
+            return NULL;
+        }
+        if (action == CA_CHEAP || action == CA_EXPENSIVE) {
+            selected = xqc_adaptive_find_candidate(candidates, count,
+                ca->path[action == CA_EXPENSIVE].id);
+            pick_reason = action == CA_CHEAP ? XQC_ADAPTIVE_PICK_CA_CHEAP
+                                             : XQC_ADAPTIVE_PICK_CA_EXPENSIVE;
+        } else {
+            selected = xqc_adaptive_pick_bulk(adaptive, candidates, count,
+                packet_size, &intentionally_blocked, &pick_reason, conn, packet_out,
+                reinject, now, arrival_v2);
+        }
     }
 
     if (xqc_arrival_is_defer(conn, packet_out)) { return NULL; }
@@ -1736,6 +1775,31 @@ const xqc_scheduler_callback_t xqc_adaptive_scheduler_cb = {
     .xqc_scheduler_conn_close_diag  = xqc_adaptive_scheduler_conn_close_diag,
 };
 
+static size_t
+xqc_ca_size(void)
+{
+    return sizeof(xqc_ca_scheduler_t);
+}
+
+static void
+xqc_ca_init(void *scheduler, xqc_log_t *log, xqc_scheduler_params_t *params)
+{
+    xqc_ca_scheduler_t *s = scheduler;
+    memset(s, 0, sizeof(*s));
+    xqc_adaptive_scheduler_init(&s->base, log, params);
+    if (!s->base.warmup_config_us) { s->base.warmup_config_us = 900000; }
+    s->base.sched_diag.sched_name = "ca_adaptive";
+    s->ca.timer = -1;
+    s->ca.path[0].id = s->ca.path[1].id = UINT64_MAX;
+}
+
+const xqc_scheduler_callback_t xqc_ca_adaptive_scheduler_cb = {
+    .xqc_scheduler_size = xqc_ca_size,
+    .xqc_scheduler_init = xqc_ca_init,
+    .xqc_scheduler_get_path = xqc_adaptive_scheduler_get_path,
+    .xqc_scheduler_conn_close_diag = xqc_adaptive_scheduler_conn_close_diag,
+};
+
 /* Finalize observation only. The scheduler phase and all decisions are untouched. */
 void
 xqc_adaptive_observer_task_end(xqc_connection_t *conn)
@@ -1768,7 +1832,7 @@ xqc_adaptive_observer_json(xqc_connection_t *conn, char *out, size_t cap)
     if (!conn->scheduler_callback || (conn->scheduler_callback->xqc_scheduler_get_path != xqc_adaptive_scheduler_cb.xqc_scheduler_get_path && conn->scheduler_callback->xqc_scheduler_get_path != xqc_adaptive_v2_scheduler_cb.xqc_scheduler_get_path) || !conn->scheduler) { return 0; }
     const xqc_adaptive_scheduler_t *a = conn->scheduler;
     const char *names[] = {"none", "warmup", "primary", "probe", "cwnd_fallback",
-        "reinject_fallback", "best_fallback", "single", "original"};
+        "reinject_fallback", "best_fallback", "single", "original", "ca_cheap", "ca_expensive"};
     char primary[32] = "null", secondary[32] = "null", warmup[32] = "null";
     char started[32] = "null", ended[32] = "null", duration[32] = "null", exit_reason[96] = "null";
     if (a->warmup_observed_start_us) { snprintf(started, sizeof(started), "%"PRIu64, a->warmup_observed_start_us); }
@@ -1799,7 +1863,7 @@ xqc_adaptive_observer_json(xqc_connection_t *conn, char *out, size_t cap)
         "\"fallback_scheduled_reservation_count\":%"PRIu64","
         "\"fallback_real_inflight_bytes\":%"PRIu64",\"fallback_scheduled_reservation_bytes\":%"PRIu64","
         "\"reinject_selected_bytes\":%"PRIu64,
-        conn->scheduler_callback->xqc_scheduler_get_path == xqc_adaptive_v2_scheduler_cb.xqc_scheduler_get_path ? "adaptive-v2" : "adaptive",
+        conn->scheduler_callback->xqc_scheduler_get_path == xqc_adaptive_v2_scheduler_cb.xqc_scheduler_get_path ? "adaptive-v2" : (xqc_ca_state(conn) ? "ca_adaptive" : "adaptive"),
         xqc_adaptive_phase_name(a->phase), a->warmup_config_us ? "fixed_duration" : "legacy_thresholds",
         warmup, started, ended, duration, exit_reason, a->warmup_elapsed_us ? "true" : "false", a->primary_valid ? "true" : "false", primary, secondary,
         a->probe_pct, conn->observer ? conn->observer->role_epoch : 0,
@@ -1808,14 +1872,19 @@ xqc_adaptive_observer_json(xqc_connection_t *conn, char *out, size_t cap)
         a->observer_real_bytes, a->observer_reserved_bytes, a->observer_reinject_bytes);
     if (n < 0 || (size_t)n >= cap) { return 0; }
     size_t used = (size_t)n;
-    for (unsigned i = 1; i < 9; ++i) {
+    unsigned reasons = xqc_ca_state(conn) ? XQC_ADAPTIVE_PICK_COUNT : XQC_ADAPTIVE_PICK_CA_CHEAP;
+    for (unsigned i = 1; i < reasons; ++i) {
         n = snprintf(out + used, cap - used,
             ",\"%s_selected_count\":%"PRIu64",\"%s_selected_bytes\":%"PRIu64,
             names[i], a->observer_reason_count[i], names[i], a->observer_reason_bytes[i]);
         if (n < 0 || (size_t)n >= cap - used) { return 0; }
         used += (size_t)n;
     }
-    return 1;
+    xqc_ca_state_t *ca = xqc_ca_state(conn);
+    if (!ca) { return 1; }
+    if (ca->json) { return ca->json(conn, ca, out + used, cap - used); }
+    n = snprintf(out + used, cap - used, ",\"ca_mode\":\"performance\",\"ca_reason\":\"no_get\"");
+    return n > 0 && (size_t)n < cap - used;
 }
 
 int
@@ -1829,7 +1898,7 @@ xqc_adaptive_observer_path_json(xqc_connection_t *conn, uint64_t id, char *out, 
     }
     if (!state) { return 0; }
     const char *names[] = {"none", "warmup", "primary", "probe", "cwnd_fallback",
-        "reinject_fallback", "best_fallback", "single", "original"};
+        "reinject_fallback", "best_fallback", "single", "original", "ca_cheap", "ca_expensive"};
     int initial = snprintf(out, cap,
         ",\"last_evaluation_us\":%"PRIu64",\"evaluated_packet_bytes\":%"PRIu64","
         "\"evaluation_block_reason\":%d,\"evaluation_check_cwnd\":%d,\"evaluation_reinject_excluded\":%d",
@@ -1837,7 +1906,8 @@ xqc_adaptive_observer_path_json(xqc_connection_t *conn, uint64_t id, char *out, 
         state->observer_check_cwnd, state->observer_reinject_excluded);
     if (initial < 0 || (size_t)initial >= cap) { return 0; }
     size_t used = (size_t)initial;
-    for (unsigned i = 1; i < 9; ++i) {
+    unsigned reasons = xqc_ca_state(conn) ? XQC_ADAPTIVE_PICK_COUNT : XQC_ADAPTIVE_PICK_CA_CHEAP;
+    for (unsigned i = 1; i < reasons; ++i) {
         int n = snprintf(out + used, cap - used,
             ",\"path_%s_selected_count\":%"PRIu64",\"path_%s_selected_bytes\":%"PRIu64,
             names[i], state->observer_reason_count[i], names[i], state->observer_reason_bytes[i]);
