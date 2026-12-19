@@ -4,7 +4,8 @@
 
 每轮包含 adaptive-900ms、adaptive-q1、ecf、adaptive-q2 各一次。三个 Adaptive 组的发送端均预热 900 ms。
 每次聚合之后固定插入 rmnet_data0、usb0 各一次 original_minrtt 单链路测速。
-一轮共4次聚合、8次单链路；轮数可修改 DEFAULT_ROUNDS 或使用 -m / --rounds。
+一轮共4次聚合、8次单链路。修改 RUN_HOURS 可按小时运行，也可用 -m / --rounds 限制轮数。
+设置 RUN_HOURS 后，从 SSH 预检开始计时，到期中止当前测试并开始清理。
 每轮重新打乱聚合顺序，相邻轮次排列不重复；随机种子和完整顺序写入实验计划。
 
 检查计划：python 压测_500MB_聚合算法对比.py -m 10 --dry-run
@@ -29,10 +30,12 @@ from pathlib import Path
 import random
 import secrets
 import sys
+from threading import TIMEOUT_MAX
 from typing import Optional
 
 
-# 用户配置区：直接运行采用这些值，命令行参数可覆盖轮数和随机种子。
+# 用户配置区。
+RUN_HOURS = None  # 填正数（例如 2.5）；None 按轮数运行。到时限即开始清理。
 DEFAULT_ROUNDS = 1
 DEFAULT_RANDOM_SEED = None  # None每次随机；整数种子可复现相同轮数的计划。
 DEFAULT_OUTPUT_ROOT = str(Path(__file__).resolve().parent / "log_500MB_聚合算法对比")
@@ -127,6 +130,14 @@ def parse_args(argv=None):
         raise SystemExit("本入口每轮随机排列四种配置，请保留execution-mode=round-robin、sequence=fixed")
     if args.order != ["agg", "rmnet", "usb"]:
         raise SystemExit("本入口固定每次聚合后插测rmnet_data0、usb0；--order须为agg,rmnet,usb")
+    args.run_time_seconds = None
+    if RUN_HOURS is not None:
+        if type(RUN_HOURS) not in (int, float) or not 0 < RUN_HOURS <= TIMEOUT_MAX / 3600:
+            raise SystemExit("RUN_HOURS 须为有效的正数（小时），或设为 None")
+        args.run_time_seconds = RUN_HOURS * 3600
+    args.run_until_deadline = args.run_time_seconds is not None and not args.iterations_explicit
+    if args.run_until_deadline:
+        args.iterations = 1  # 先生成一轮用于预检，其余按需生成。
     args.sweep_rounds = args.iterations
     args.show_sweep_round_progress = True
     if args.random_seed is None:
@@ -137,11 +148,13 @@ def parse_args(argv=None):
     return args
 
 
-def build_test_plan(args):
+def _comparison_rounds(args):
     rng = random.Random(args.random_seed)
-    plan, previous_order = [], None
-    args.round_algorithm_orders = []
-    for number in range(1, args.iterations + 1):
+    previous_order = None
+    number = 0
+    while True:
+        number += 1
+        plan = []
         order = list(AGGREGATE_CONFIGURATIONS)
         rng.shuffle(order)
         while len(order) > 1 and order == previous_order:
@@ -173,6 +186,17 @@ def build_test_plan(args):
                     remote_path=args.single_link_remote_path, file_bytes=SINGLE_LINK_FILE_BYTES,
                     measurement_type="single_link", after_algorithm=label,
                 ))
+        yield plan
+
+
+def build_test_plan(args):
+    args.round_algorithm_orders = []
+    rounds = _comparison_rounds(args)
+    plan = []
+    for _ in range(args.iterations):
+        plan.extend(next(rounds))
+    if args.run_until_deadline:
+        args._extra_rounds = rounds
     return plan
 
 
@@ -183,6 +207,7 @@ def write_experiment_plan(root, session, args, plan):
     aggregate_count = sum(case.mode == "agg" for case in plan)
     config.update(
         script_entrypoint=Path(__file__).name, rounds=args.iterations,
+        run_hours=RUN_HOURS, round_limit=None if args.run_until_deadline else args.iterations,
         random_seed=args.random_seed, round_algorithm_orders=args.round_algorithm_orders,
         algorithm_configurations=[dict(label=label, scheduler=name, warmup_ms=warmup,
                                        adaptive_arrival_mode=engine.arrival_benchmark.server_mode(args, name))
@@ -199,8 +224,12 @@ def write_experiment_plan(root, session, args, plan):
         planned_single_link_transfers=len(plan) - aggregate_count,
     )
     path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-    engine.LOG.info("随机种子=%s；每轮4次500MiB聚合＋8次100MiB单链路，共%s轮",
-                    args.random_seed, args.iterations)
+    if args.run_until_deadline:
+        engine.LOG.info("随机种子=%s；按时限 %.6g 小时运行，已生成 %s 轮计划",
+                        args.random_seed, RUN_HOURS, args.iterations)
+    else:
+        engine.LOG.info("随机种子=%s；每轮4次500MiB聚合＋8次100MiB单链路，共%s轮",
+                        args.random_seed, args.iterations)
 
 
 def _status(case, record, started_cases):
