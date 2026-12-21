@@ -48,14 +48,11 @@ import logging
 import math
 import os
 import posixpath
-import queue
 import re
 import shlex
 import signal
-import socket
 import statistics
 import sys
-import threading
 import time
 import uuid
 from collections import Counter
@@ -298,85 +295,8 @@ class CommandResult:
         return self.output + "\n" + self.stderr
 
 
-class RunTimeExpired(KeyboardInterrupt):
-    """Unwind the current operation without treating the limit as a retryable failure."""
-
-
-class RunTimeLimit:
-    def __init__(self, seconds, remotes):
-        self.seconds = seconds
-        self.remotes = remotes
-        self.deadline = None
-        self._timer = None
-        self._expired = threading.Event()
-
-    def start(self):
-        if self.seconds is None:
-            return
-        self.deadline = time.monotonic() + self.seconds
-        for remote in self.remotes:
-            remote.run_time_limit = self
-        timer = threading.Timer(self.remaining(), self._expire)
-        timer.daemon = True
-        timer.start()
-        self._timer = timer
-
-    def _expire(self):
-        self._expired.set()
-        for remote in self.remotes:
-            remote.interrupt_transport()
-
-    def stop(self):
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer.join()
-        for remote in self.remotes:
-            remote.run_time_limit = None
-
-    def is_expired(self):
-        return self.deadline is not None and (self._expired.is_set() or time.monotonic() >= self.deadline)
-
-    def remaining(self, maximum=None):
-        if self.deadline is None:
-            return maximum
-        seconds = self.deadline - time.monotonic()
-        if self._expired.is_set() or seconds <= 0:
-            raise RunTimeExpired()
-        return min(seconds, maximum) if maximum is not None else seconds
-
-    def sleep(self, seconds):
-        if self.deadline is None:
-            time.sleep(seconds)
-            return
-        self._expired.wait(self.remaining(seconds))
-        self.remaining()
-
-    def wait_for(self, operation):
-        # DNS and Windows console reads can block before an SSH socket exists.
-        self.remaining()
-        result = queue.Queue(maxsize=1)
-
-        def run():
-            try:
-                result.put((operation(), None))
-            except BaseException as exc:
-                result.put((None, exc))
-
-        threading.Thread(target=run, daemon=True).start()
-        try:
-            value, error = result.get(timeout=self.remaining())
-        except queue.Empty:
-            raise RunTimeExpired() from None
-        self.remaining()
-        if error is not None:
-            raise error
-        return value
-
-
 class SSHRemote:
     """Small Paramiko runner with separate output and a hard wall-clock limit."""
-
-    run_time_limit: Optional[RunTimeLimit] = None
 
     def __init__(
         self,
@@ -398,21 +318,6 @@ class SSHRemote:
         self.client = None
         self._sftp = None
 
-    def remaining_time(self, maximum=None):
-        if self.run_time_limit is None:
-            return maximum
-        return self.run_time_limit.remaining(maximum)
-
-    def interrupt_transport(self):
-        # Break blocked Paramiko channel/auth reads without executing remote code.
-        client = self.client
-        transport = client.get_transport() if client is not None else None
-        if transport is not None:
-            try:
-                transport.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-
     def connect(self) -> None:
         if paramiko is None:
             raise RuntimeError(
@@ -430,10 +335,10 @@ class SSHRemote:
             "hostname": self.hostname,
             "port": self.port,
             "username": self.username,
-            "timeout": self.remaining_time(15),
-            "banner_timeout": self.remaining_time(15),
-            "auth_timeout": self.remaining_time(20),
-            "channel_timeout": self.remaining_time(30),
+            "timeout": 15,
+            "banner_timeout": 15,
+            "auth_timeout": 20,
+            "channel_timeout": 30,
         }
         if self.key_filename:
             connect_args.update(
@@ -455,30 +360,10 @@ class SSHRemote:
         else:
             connect_args.update({"allow_agent": True, "look_for_keys": True})
 
-        self.client = client
-        limit = self.run_time_limit
-
-        def connect_client():
-            try:
-                client.connect(**connect_args)
-            finally:
-                if limit.is_expired():
-                    # DNS may return after the controller has stopped waiting.
-                    client.close()
-
-        try:
-            if limit is None:
-                client.connect(**connect_args)
-            else:
-                limit.wait_for(connect_client)
-        except BaseException:
-            self.close()
-            self.remaining_time()
-            raise
+        client.connect(**connect_args)
         transport = client.get_transport()
         if transport is None or not transport.is_active():
-            self.close()
-            self.remaining_time()
+            client.close()
             raise RuntimeError(f"{self.label} SSH transport 未激活")
         transport.set_keepalive(30)
         key = transport.get_remote_server_key()
@@ -492,6 +377,7 @@ class SSHRemote:
             key.get_name(),
             fingerprint,
         )
+        self.client = client
 
     def is_connected(self) -> bool:
         if self.client is None:
@@ -507,7 +393,6 @@ class SSHRemote:
         stderr_path: Optional[Path] = None,
         max_capture_bytes: int = 64 * 1024 * 1024,
     ) -> CommandResult:
-        self.remaining_time()
         if not self.is_connected():
             raise RuntimeError(f"{self.label} SSH未连接")
         channel = None
@@ -537,17 +422,14 @@ class SSHRemote:
             sink = open_capture(output_path)
             stderr_sink = open_capture(stderr_path)
             transport = self.client.get_transport()
-            channel = transport.open_session(timeout=self.remaining_time(min(float(timeout_s), 30.0)))
+            channel = transport.open_session(timeout=min(float(timeout_s), 30.0))
             channel.set_combine_stderr(False)
-            self.remaining_time()
             channel.exec_command(command)
             started = time.monotonic()
             deadline = started + float(timeout_s)
             while True:
-                self.remaining_time()
                 made_progress = False
                 while channel.recv_ready():
-                    self.remaining_time()
                     chunk = channel.recv(65536)
                     if not chunk:
                         break
@@ -561,7 +443,6 @@ class SSHRemote:
                         truncated = True
 
                 while channel.recv_stderr_ready():
-                    self.remaining_time()
                     chunk = channel.recv_stderr(65536)
                     if not chunk:
                         break
@@ -597,10 +478,7 @@ class SSHRemote:
                         truncated=truncated or stderr_truncated,
                     )
                 if not made_progress:
-                    time.sleep(self.remaining_time(0.05))
-        except Exception:
-            self.remaining_time()
-            raise
+                    time.sleep(0.05)
         finally:
             if sink is not None:
                 sink.close()
@@ -609,7 +487,6 @@ class SSHRemote:
             if channel is not None:
                 channel.close()
 
-        self.remaining_time()
         elapsed = time.monotonic() - started
         return CommandResult(
             output=captured.decode("utf-8", errors="replace"),
@@ -625,7 +502,6 @@ class SSHRemote:
         local_path: Path,
         socket_timeout_s: float = 120,
     ) -> None:
-        self.remaining_time()
         if not self.is_connected():
             raise RuntimeError(f"{self.label} SSH未连接")
         local_path.parent.mkdir(parents=True, exist_ok=True)
@@ -635,14 +511,12 @@ class SSHRemote:
                 self._close_sftp()
             if self._sftp is None:
                 self._sftp = self.client.open_sftp()
-            self._sftp.get_channel().settimeout(self.remaining_time(socket_timeout_s))
+            self._sftp.get_channel().settimeout(socket_timeout_s)
             self._sftp.get(remote_path, str(temporary))
-            self.remaining_time()
             os.replace(temporary, local_path)
         except BaseException:
             self._close_sftp()
             temporary.unlink(missing_ok=True)
-            self.remaining_time()
             raise
 
     def _close_sftp(self) -> None:
@@ -687,9 +561,7 @@ def connect_ssh_with_optional_prompt(remote: SSHRemote, password_label: str) -> 
         if remote.password or remote.key_filename or not sys.stdin.isatty():
             raise
         LOG.warning("%s首次SSH认证失败: %s", remote.label, first_error)
-    prompt = f"{password_label} SSH密码: "
-    limit = getattr(remote, "run_time_limit", None)
-    remote.password = limit.wait_for(lambda: getpass.getpass(prompt)) if limit is not None else getpass.getpass(prompt)
+    remote.password = getpass.getpass(f"{password_label} SSH密码: ")
     remote.connect()
 
 
@@ -2114,7 +1986,7 @@ def parse_gx_args(argv: Optional[Sequence[str]] = None, *, get_only=False,
     parser.add_argument("--get-confirm-timeout-ms", type=int, default=DEFAULT_GET_CONFIRM_TIMEOUT_MS,
                         help="每次 GET 等待云端收尾确认的时限（默认 %(default)s ms）")
 
-    parser.add_argument(*iteration_options, dest="iterations", type=int)
+    parser.add_argument(*iteration_options, dest="iterations", type=int, default=DEFAULT_ITERATIONS)
     parser.add_argument(
         "--direction",
         choices=("get",) if get_only else ("both", "get", "post"),
@@ -2207,9 +2079,6 @@ def parse_gx_args(argv: Optional[Sequence[str]] = None, *, get_only=False,
     if configure_parser is not None:
         configure_parser(parser)
     args = parser.parse_args(argv)
-    args.iterations_explicit = args.iterations is not None
-    if not args.iterations_explicit:
-        args.iterations = DEFAULT_ITERATIONS
     if single_link_remote_path is not None and args.remote_path == args.single_link_remote_path:
         parser.error("单链路100MiB和聚合1GiB必须指定不同的源文件URL")
     if not 1 <= args.observer_interval_ms <= 60000:
@@ -2388,19 +2257,6 @@ def start_server_quiet(
     observe(args, "track_temporary", "server", None,
             remote_pidfile, startup_file, startup_error_file)
     port_pattern = f":{int(args.quic_port)}([[:space:]]|$)"
-    launch = q(args.server_executable)
-    pid_record = (
-        "server_start=$(awk '{print $22}' \"/proc/$server_pid/stat\" 2>/dev/null || true); "
-        f"printf '%s %s\\n' \"$server_pid\" \"$server_start\" > {q(remote_pidfile)}; "
-    )
-    if getattr(server, "run_time_limit", None) is not None:
-        # Record PID ownership in the child before it can start serving.
-        register_and_exec = (
-            "start=$(awk '{print $22}' \"/proc/$$/stat\") && [ -n \"$start\" ] && "
-            "printf '%s %s\\n' \"$$\" \"$start\" > \"$1\" || exit 94; shift; exec \"$@\""
-        )
-        launch = f"sh -c {q(register_and_exec)} sh {q(remote_pidfile)} {launch}"
-        pid_record = ""
     command = (
         f"cd -- {q(args.server_dir)} || exit 90; "
         f"mkdir -p {q(state_dir)} || exit 91; "
@@ -2412,7 +2268,7 @@ def start_server_quiet(
         "printf '__MINI_SERVER_PORT_IN_USE__\\n' >&2; exit 93; fi; "
         f"MINI_API_BENCH_SESSION={q(session_token)} "
         + arrival_benchmark.server_environment(args, scheduler)
-        + f"nohup {launch} "
+        + f"nohup {q(args.server_executable)} "
         f"--bind {q(args.server_bind)} "
         f"--port {int(args.quic_port)} "
         "--cert \"$PWD/server.crt\" --key \"$PWD/server.key\" --root \"$PWD\" "
@@ -2425,8 +2281,9 @@ def start_server_quiet(
         + (observe(args, "server_arguments") or "")
         + f"> {q(startup_file)} 2> {q(startup_error_file)} < /dev/null & "
         "server_pid=$!; "
-        + pid_record
-        + "printf '__MINI_SERVER_PID__=%s\\n' \"$server_pid\""
+        "server_start=$(awk '{print $22}' \"/proc/$server_pid/stat\" 2>/dev/null || true); "
+        f"printf '%s %s\\n' \"$server_pid\" \"$server_start\" > {q(remote_pidfile)}; "
+        "printf '__MINI_SERVER_PID__=%s\\n' \"$server_pid\""
     )
     observe(args, "command", "server", command)
     result = server.run(command, timeout_s=20)
@@ -2500,15 +2357,9 @@ def start_server_quiet(
                     )
                     return pid
                 # 端口可先于启动信息刷新就绪，继续在原有超时内等待。
-            limit = getattr(server, "run_time_limit", None)
-            if limit is None:
-                time.sleep(0.5)
-            else:
-                limit.sleep(0.5)
+            time.sleep(0.5)
 
         raise RuntimeError("等待云端API服务端监听端口及实际算法确认超时")
-    except RunTimeExpired:
-        raise
     except BaseException:
         stop_server(server, pid, args.server_executable, remote_pidfile, session_token)
         raise
@@ -3769,21 +3620,6 @@ def write_experiment_results(root, session, args, plan, records, started_cases):
             writer.writerows(global_rows)
 
 
-def iter_scheduled_cases(plan, args, time_limit):
-    extra_rounds = getattr(args, "_extra_rounds", None)
-    first = 0
-    while True:
-        for index in range(first, len(plan)):
-            time_limit.remaining()
-            yield plan[index]
-        time_limit.remaining()
-        if extra_rounds is None:
-            return
-        first = len(plan)
-        plan.extend(next(extra_rounds))
-        args.iterations += 1
-
-
 def gx_main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_gx_args(argv)
     directions = ("get", "post") if args.direction == "both" else (args.direction,)
@@ -3848,10 +3684,6 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                      case.client_scheduler, case.client_cc, case.server_scheduler)
         return 0
     args._observer = create_observer(args, session, log_root, board, server)
-    time_limit = RunTimeLimit(getattr(args, "run_time_seconds", None), (board, server))
-    initial_case_count = len(plan)
-    observer_started = False
-    time_limit_reached = False
     records: List[Dict[str, object]] = []
     started_cases = set()
     last_block = None
@@ -3866,7 +3698,6 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
     active_board_remove_file = False
     active_board_stop_file = ""
     active_server_monitor: Optional[Dict[str, object]] = None
-    pending_server_monitor_stop = ""
     server_stop_confirmed = False
     termination_handlers = {}
 
@@ -3882,7 +3713,6 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                 pass
 
     try:
-        time_limit.start()
         connect_ssh_with_optional_prompt(server, "云端")
         connect_ssh_with_optional_prompt(board, "板卡")
         recover_pending_cleanup(args, log_parent, board, server, session)
@@ -3924,11 +3754,9 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
             for remote_path, (source_path, source_size, _) in get_sources.items():
                 get_sources[remote_path] = (source_path, source_size, get_server_sha256(server, source_path))
 
-        time_limit.remaining()
-        observer_started = True
         observe(args, "start")
         last_logged_sweep_round = None
-        for case in iter_scheduled_cases(plan, args, time_limit):
+        for case in plan:
             args.adaptive_warmup_seconds = getattr(case, "adaptive_warmup_seconds", None) or requested_warmup
             server_warmup = warmup_observability.configuration(
                 args, arrival_benchmark.resolved_scheduler(case.server_scheduler))["adaptive_warmup_seconds"]
@@ -3955,19 +3783,15 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                                  case.sweep_round, args.sweep_rounds,
                                  " → ".join(map(str, orders[case.sweep_round-1])))
                         last_logged_sweep_round = case.sweep_round
-                    if getattr(args, "run_until_deadline", False):
-                        LOG.info("========== %s 第 %s 轮 算法=%s ==========",
-                                 case.phase, case.sweep_round, display_scheduler)
-                    else:
-                        LOG.info("========== %s 第 %s/%s 轮 算法=%s ==========",
-                                 case.phase, case.sweep_round, args.sweep_rounds, display_scheduler)
+                    LOG.info("========== %s 第 %s/%s 轮 算法=%s ==========",
+                             case.phase, case.sweep_round, args.sweep_rounds, display_scheduler)
                 else:
                     LOG.info("========== %s 周期 %s/%s 算法=%s ==========",
                              case.phase, round_index,
                              args.warmup_cycles if case.phase == "warmup" else args.iterations,
                              display_scheduler)
             if new_block and last_block is not None and args.algorithm_cooldown_s > 0:
-                time_limit.sleep(args.algorithm_cooldown_s)
+                time.sleep(args.algorithm_cooldown_s)
             if server_started and (current_server_scheduler, current_server_warmup) != (case.server_scheduler, server_warmup):
                 if not stop_server(server, server_pid, args.server_executable, remote_pidfile, session):
                     raise RuntimeError("无法确认原服务端已停止，拒绝切换算法或开始传输")
@@ -4011,7 +3835,6 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
             position_suffix = f"-{case.baseline_position}" if case.baseline_position else ""
 
             for attempt in range(1, args.retries + 2):
-                time_limit.remaining()
                 run_tag = (
                     f"api_{session}_{case.phase}_{case.profile}_r{round_index:03d}_{display_mode}_"
                     f"{direction}_i{round_index:03d}_a{attempt:02d}_{time.time_ns()}"
@@ -4087,14 +3910,12 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                     first_start = start_dt.strftime("%Y-%m-%d %H:%M:%S")
 
                 if args.resource_monitor:
-                    pending_server_monitor_stop = f"/tmp/{run_tag}_server_memory.stop"
                     active_server_monitor = start_server_resource_monitor(
                         server,
                         args,
                         run_tag,
                         remote_pidfile,
                     )
-                    pending_server_monitor_stop = ""
                 execution_error = ""
                 post_cleanup_ok = True
                 command_started = time.monotonic()
@@ -4407,7 +4228,7 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                 if observation_result["status"] not in ("OK", "DISABLED"):
                     break
                 if attempt <= args.retries and args.cooldown_s > 0:
-                    time_limit.sleep(args.cooldown_s)
+                    time.sleep(args.cooldown_s)
 
             write_speed_log(
                 profile_root,
@@ -4436,13 +4257,9 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
             if observation_result["status"] not in ("OK", "DISABLED"):
                 raise RuntimeError("当前业务结果已保存，P0观测验收失败，停止后续测试："
                                    + "; ".join(observation_result["errors"]))
-            final_case = case is plan[-1] and not getattr(args, "run_until_deadline", False)
-            if args.cooldown_s > 0 and not (final_case and time_limit.seconds is not None):
-                time_limit.sleep(args.cooldown_s)
+            if args.cooldown_s > 0:
+                time.sleep(args.cooldown_s)
 
-    except RunTimeExpired:
-        time_limit_reached = True
-        LOG.warning("已达到运行时限（%.6g 小时），开始清理", time_limit.seconds / 3600)
     except KeyboardInterrupt:
         interrupted = True
         LOG.warning("用户中断，开始清理")
@@ -4468,52 +4285,27 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
             except ValueError:  # gx_main may run in a non-main test thread.
                 pass
         try:
-            time_limit.stop()
-            if time_limit_reached and not observer_started:
-                # SSH 预检没有启动当前会话的观测或传输进程。
-                args._observer.enabled = False
-
-            def reconnect_for_cleanup(remote, label):
-                if time_limit_reached:
-                    if observer_started:
-                        cleanup_step(label + "重连", remote.connect)
-                elif not remote.is_connected():
-                    cleanup_step(label + "重连", lambda: connect_ssh_with_optional_prompt(remote, label))
-
-            reconnect_for_cleanup(board, "板卡")
+            for remote, label in ((board, "板卡"), (server, "云端")):
+                if not remote.is_connected():
+                    cleanup_step(label + "重连", lambda r=remote, text=label: connect_ssh_with_optional_prompt(r, text))
+            if active_server_monitor is not None:
+                cleanup_step("停止服务端资源监控", lambda: stop_server_resource_monitor(server, active_server_monitor))
             if active_attempt_token and active_board_path:
                 cleanup_step("停止当前客户端", lambda: cleanup_board_attempt(
                     board, active_attempt_token, args.board_dir, active_board_path,
                     not active_board_remove_file, active_board_stop_file))
-            reconnect_for_cleanup(server, "云端")
-            if active_server_monitor is not None:
-                cleanup_step("停止服务端资源监控", lambda: stop_server_resource_monitor(server, active_server_monitor))
-            elif time_limit_reached and pending_server_monitor_stop:
-                cleanup_step("通知启动中的服务端资源监控退出", lambda: server.run(
-                    f"touch -- {q(pending_server_monitor_stop)}", timeout_s=5).exit_code == 0)
-            if server_started and (server_pid or time_limit_reached):
+            if server_started and server_pid:
                 def stop_current_server():
                     nonlocal server_stop_confirmed
-                    pid = server_pid
-                    if pid is None:
-                        result = server.run(f"cat -- {q(remote_pidfile)}", timeout_s=5)
-                        if result.timed_out or result.truncated:
-                            return False
-                        owned_pid = re.fullmatch(r"([1-9][0-9]*) [0-9]+", result.output.strip())
-                        if result.exit_code != 0 or owned_pid is None:
-                            server_stop_confirmed = args._observer._cleanup_idle("server")
-                            return server_stop_confirmed
-                        pid = int(owned_pid.group(1))
                     server_stop_confirmed = stop_server(
-                        server, pid, args.server_executable, remote_pidfile, session)
+                        server, server_pid, args.server_executable, remote_pidfile, session)
                     return server_stop_confirmed
                 cleanup_step("停止API服务端", stop_current_server)
             if server_stop_confirmed:
                 cleanup_step("Archive adaptive arrival events", lambda: arrival_benchmark.collect(
                     server, remote_state_dir, log_root,
                     expected_q1=getattr(args, "_arrival_server_build", {}).get("expected_q1_queue_us")))
-            if remote_activity_started or not time_limit_reached:
-                cleanup_step("归档服务端日志", lambda: observe(args, "archive_server_log", remote_state_dir))
+            cleanup_step("归档服务端日志", lambda: observe(args, "archive_server_log", remote_state_dir))
             cleanup_step("导出观测结果", lambda: observe(args, "finish"))
             # Retry independently even if finish/export or an earlier cleanup
             # step failed. The durable journal is recovered on the next launch.
@@ -4532,10 +4324,6 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                 cleanup_errors.append("仍有待回收产物，详见 observability/manifest.json 的 cleanup 字段")
             status = {"complete": not cleanup_errors, "errors": cleanup_errors,
                       "discarded_unarchived": state.get("discarded_unarchived", [])}
-            if time_limit.seconds is not None:
-                status["stop_reason"] = (
-                    "time_limit" if time_limit_reached else "interrupted" if interrupted
-                    else "error" if fatal_error else "round_limit")
             cleanup_step("保存回收状态", lambda: (log_root / "cleanup_status.json").write_text(
                 json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8"))
             if cleanup_errors:
@@ -4558,9 +4346,6 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
         except OSError:
             pass
 
-    if len(plan) != initial_case_count:
-        args.adaptive_warmup_seconds = requested_warmup
-        write_experiment_plan(log_root, session, args, plan)
     write_experiment_results(log_root, session, args, plan, records, started_cases)
     LOG.info("实验结果: %s", log_root)
     LOG.info("跨算法汇总: %s", log_root / "algorithm_summary.csv")
@@ -4569,8 +4354,6 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
         return 130
     if fatal_error:
         return 2
-    if time_limit_reached:
-        return 124
     all_successful = all(bool(record["success"]) for record in records)
     expected_records = len(plan)
     return 0 if all_successful and len(records) == expected_records else 1

@@ -4,22 +4,19 @@ import csv
 import importlib.util
 import io
 import json
-import logging
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
-from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "test_wht/压测_500MB_聚合算法对比_限时与日志高亮.py"
+SOURCE = ROOT / "test_wht/压测_500MB_聚合算法对比.py"
 
 
 def load(name, path):
@@ -41,44 +38,6 @@ def read_csv(path):
 
 
 class AggregateAlgorithmComparison(unittest.TestCase):
-    def test_console_highlights_fields_without_changing_log_text(self):
-        samples = [
-            ("========== measured 第 5/10 轮 算法=adaptive-q1 ==========",
-             {"第 5/10 轮": 96, "adaptive-q1": 93}),
-            ("========== measured 第 5 轮 算法=ecf ==========", {"第 5 轮": 96, "ecf": 93}),
-            ("========== measured 第 5 轮 算法=original_minrtt ==========",
-             {"第 5 轮": 96, "original_minrtt": 93}),
-            ("云端API服务端已就绪: pid=42 scheduler=adaptive-q2-900ms max_connections=128", {}),
-            ("开始测试: round=5 baseline_position=after_adaptive-q1 调度算法=original_minrtt 拥塞算法=bbr", {}),
-            ("GET FCT: scheduler=adaptive-q1 round=5 get_fct_mbps=218.66275", {}),
-            ("测试成功: scheduler=adaptive-q1 time_ms=19181.611 mbps=218.663 metric=fixture",
-             {"218.663": 92}),
-            ("测试失败: scheduler=adaptive-q2 round=5 reason=fixture", {}),
-            ("measured_fixture: client_scheduler=adaptive cc=bbr server=adaptive-q2", {}),
-        ]
-        plain_formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
-        formatter = entry._ComparisonConsoleFormatter(plain_formatter)
-        for message, highlights in samples:
-            with self.subTest(message=message):
-                record = logging.LogRecord("fixture", logging.INFO, __file__, 1, message, (), None)
-                colored = formatter.format(record)
-                self.assertEqual(re.sub(r"\x1b\[[0-9;]+m", "", colored), plain_formatter.format(record))
-                matches = re.findall(r"\x1b\[1;(\d+)m(.*?)\x1b\[0m", colored)
-                self.assertEqual([(name, int(color)) for color, name in matches], list(highlights.items()))
-
-    def test_redirected_console_keeps_plain_output(self):
-        console = io.StringIO()
-        handlers, level = core.LOG.handlers[:], core.LOG.level
-        try:
-            with redirect_stdout(console):
-                core.configure_console_logging()
-                core.LOG.info("测试成功: scheduler=%s mbps=%s", "adaptive-q1", "218.663")
-            self.assertIn("INFO 测试成功: scheduler=adaptive-q1 mbps=218.663", console.getvalue())
-            self.assertNotIn("\x1b[", console.getvalue())
-        finally:
-            core.LOG.handlers[:] = handlers
-            core.LOG.setLevel(level)
-
     def test_copied_entry_reports_missing_dependency_then_runs_in_another_directory(self):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder) / "test"
@@ -187,24 +146,6 @@ class AggregateAlgorithmComparison(unittest.TestCase):
             with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 entry.parse_args(argv)
 
-    def test_time_only_dry_run_previews_one_round_without_ssh(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(entry, "RUN_HOURS", 2.5), \
-                patch.object(core, "connect_ssh_with_optional_prompt") as connect:
-            self.assertEqual(entry.main(["--dry-run", "--output-root", folder]), 0)
-            connect.assert_not_called()
-            root = next(Path(folder).iterdir())
-            config = json.loads((root / "experiment_config.json").read_text(encoding="utf-8"))
-            self.assertEqual(config["run_hours"], 2.5)
-            self.assertIsNone(config["round_limit"])
-            self.assertEqual(len(read_csv(root / "test_plan.csv")), 12)
-            self.assertFalse((root / "cleanup_status.json").exists())
-
-    def test_invalid_hours_are_rejected(self):
-        for value in (0, -1, True, "2.5", float("inf"), float("nan")):
-            with self.subTest(value=value), patch.object(entry, "RUN_HOURS", value):
-                with self.assertRaisesRegex(SystemExit, "RUN_HOURS"):
-                    entry.parse_args([])
-
     def test_dry_run_saves_sizes_order_seed_and_no_ssh(self):
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()), \
                 patch.object(core.SSHRemote, "connect", side_effect=AssertionError("unexpected SSH")):
@@ -246,65 +187,16 @@ class AggregateAlgorithmComparison(unittest.TestCase):
                              "INCOMPLETE")
 
     def test_fake_transfer_flow_switches_parameters_and_preserves_both_single_links(self):
-        self._check_fake_transfer_flow(rounds=2)
-
-    def test_round_limit_can_finish_before_time_limit(self):
-        self._check_fake_transfer_flow(rounds=2, hours=0.25)
-
-    def test_time_only_run_adds_rounds_and_stops_during_a_transfer(self):
-        self._check_fake_transfer_flow(hours=0.25, expire_on_transfer=14)
-
-    def test_expiry_during_server_start_uses_session_pidfile(self):
-        self._check_fake_transfer_flow(hours=0.25, expire_during_start=True)
-
-    def test_expiry_during_initial_connection_does_not_reconnect(self):
-        self._check_fake_transfer_flow(hours=0.25, expire_during_preflight=True)
-
-    def test_watchdog_wakes_a_blocked_ssh_command(self):
-        disconnected = Event()
-        remote = core.SSHRemote("local-fixture", "fixture", None, None, 22, False, "fixture")
-        channel = Mock()
-        transport = remote.client = Mock()
-        transport.get_transport.return_value = transport
-        transport.open_session.return_value = channel
-
-        def wait_for_disconnect(_command):
-            if not disconnected.wait(timeout=2):
-                raise AssertionError("watchdog did not close the socket")
-            raise OSError("fixture socket gone")
-
-        channel.exec_command.side_effect = wait_for_disconnect
-        transport.sock.shutdown.side_effect = lambda _mode: disconnected.set()
-        limit = core.RunTimeLimit(0.2, (remote,))
-        try:
-            limit.start()
-            with self.assertRaises(core.RunTimeExpired):
-                remote.run("fixture only", 30)
-            transport.sock.shutdown.assert_called_once()
-        finally:
-            limit.stop()
-        self.assertIsNone(remote.run_time_limit)
-
-    def _check_fake_transfer_flow(self, rounds=None, hours=None, expire_on_transfer=None,
-                                  expire_during_start=False, expire_during_preflight=False):
-        commands, starts, beginnings, reconnected, pidfiles = [], [], [], [], []
+        commands, starts, beginnings = [], [], []
 
         class Remote:
             def __init__(self, **kwargs):
                 self.board = kwargs["hostname"] == entry.base.DEFAULT_BOARD_SSH_HOST
             def is_connected(self): return True
             def close(self): pass
-            def connect(self):
-                self_outer.assertIsNone(self.run_time_limit)
-                reconnected.append(self.board)
             def run(self, command, **kwargs):
                 output = ""
-                if command.startswith("cat -- ") and command.rstrip().endswith("/server.pid"):
-                    pidfiles.append(command.removeprefix("cat -- "))
-                    return core.CommandResult("123 456\n", 0, 0)
                 if self.board:
-                    if len(commands) == expire_on_transfer:
-                        expire(self)
                     argv = commands[-1]
                     size = entry.FILE_BYTES if argv.count("--interface") == 2 else entry.SINGLE_LINK_FILE_BYTES
                     attempt = argv[argv.index("--attempt-id")+1]
@@ -334,24 +226,11 @@ class AggregateAlgorithmComparison(unittest.TestCase):
             (Path(root) / "observability").mkdir(parents=True, exist_ok=True)
             return observer
 
-        self_outer = self
-
-        def expire(remote):
-            limit = remote.run_time_limit
-            limit.deadline = core.time.monotonic() - 1
-            limit.remaining()
-
-        def connect_initial(remote, _label):
-            if expire_during_preflight:
-                expire(remote)
-
         def start_server(server, args, *positional, **kwargs):
             starts.append((kwargs["scheduler"], args.adaptive_warmup_seconds))
-            if expire_during_start:
-                expire(server)
             return 123
 
-        replacements = dict(SSHRemote=Remote, connect_ssh_with_optional_prompt=Mock(side_effect=connect_initial),
+        replacements = dict(SSHRemote=Remote, connect_ssh_with_optional_prompt=Mock(),
             recover_pending_cleanup=Mock(), server_preflight=Mock(side_effect=lambda server, directory, exe, path, **kw:
                 (directory+path, kw["expected_bytes"])), board_preflight=Mock(),
             validate_server_scheduler_support=Mock(), start_server_quiet=Mock(side_effect=start_server),
@@ -362,37 +241,9 @@ class AggregateAlgorithmComparison(unittest.TestCase):
             for name, value in replacements.items(): stack.enter_context(patch.object(core, name, value))
             log = stack.enter_context(patch.object(core.LOG, "info"))
             stack.enter_context(patch.object(core.LOG, "error"))
-            stack.enter_context(patch.object(entry, "RUN_HOURS", hours))
-            argv = ["--random-seed", "42", "--cooldown-s", "0", "--output-root", folder]
-            if rounds is not None:
-                argv += ["-m", str(rounds)]
-            timed_out = expire_on_transfer or expire_during_start or expire_during_preflight
-            self.assertEqual(entry.main(argv), 124 if timed_out else 0)
+            self.assertEqual(entry.main(["-m", "2", "--random-seed", "42", "--cooldown-s", "0",
+                                         "--output-root", folder]), 0)
             root = next(Path(folder).iterdir())
-            status = json.loads((root / "cleanup_status.json").read_text(encoding="utf-8"))
-            self.assertTrue(status["complete"])
-            if hours is not None:
-                self.assertEqual(status["stop_reason"], "time_limit" if timed_out else "round_limit")
-            if timed_out:
-                rows = read_csv(root / "aggregate_single_link_comparison.csv")
-                if expire_on_transfer:
-                    self.assertEqual(len(commands), 14)
-                    self.assertEqual(len(rows), 8)
-                    self.assertTrue(all(row["comparison_status"] == "OK" for row in rows[:4]))
-                    self.assertEqual(rows[4]["aggregate_status"], "SUCCESS")
-                    self.assertEqual(rows[4]["rmnet_status"], "ABORTED")
-                    self.assertEqual(rows[4]["usb_status"], "NOT_RUN")
-                    self.assertEqual(replacements["cleanup_board_attempt"].call_count, 14)
-                else:
-                    self.assertTrue(all(row["aggregate_status"] == "NOT_RUN" for row in rows))
-                    self.assertEqual(len(commands), 0)
-                if expire_during_start:
-                    self.assertEqual(replacements["stop_server"].call_args.args[1], 123)
-                    tracked_pidfile = replacements["stop_server"].call_args.args[3]
-                    self.assertEqual(pidfiles, [tracked_pidfile])
-                self.assertEqual(reconnected, [] if expire_during_preflight else [True, False])
-                self.assertEqual(len(read_csv(root / "test_plan.csv")), len(rows) * 3)
-                return
             self.assertEqual(len(commands), 24)
             expected_starts = []
             for info, argv in zip(beginnings, commands):

@@ -4,12 +4,12 @@
 
 每轮包含 adaptive-900ms、adaptive-q1、ecf、adaptive-q2 各一次。三个 Adaptive 组的发送端均预热 900 ms。
 每次聚合之后固定插入 rmnet_data0、usb0 各一次 original_minrtt 单链路测速。
-一轮共4次聚合、8次单链路。修改 RUN_HOURS 可按小时运行，也可用 -m / --rounds 限制轮数。
-设置 RUN_HOURS 后，从 SSH 预检开始计时，到期中止当前测试并开始清理。
+一轮共4次聚合、8次单链路。先填写脚本顶部的 RUN_HOURS，再直接运行。
+从 SSH 预检开始计时，持续生成测试轮次，到期中止当前测试并开始清理。
 每轮重新打乱聚合顺序，相邻轮次排列不重复；随机种子和完整顺序写入实验计划。
 
-检查计划：python 压测_500MB_聚合算法对比_限时与日志高亮.py -m 10 --dry-run
-实际测试：python 压测_500MB_聚合算法对比_限时与日志高亮.py -m 10
+检查首轮计划：python Q1压测脚本.py --dry-run
+实际测试：python Q1压测脚本.py
 复现顺序：追加 --random-seed 123
 
 沿用现有500MiB/100MiB源文件、GET FCT、P0观测及清理流程，每连接一份完整文件。
@@ -38,10 +38,9 @@ from typing import Optional
 
 
 # 用户配置区。
-RUN_HOURS = None  # 填正数（例如 2.5）后直接运行即按时限测试；None 按轮数运行。
-DEFAULT_ROUNDS = 1
+RUN_HOURS = None  # 必填，单位为小时，例如 2.5。
 DEFAULT_RANDOM_SEED = None  # None每次随机；整数种子可复现相同轮数的计划。
-DEFAULT_OUTPUT_ROOT = str(Path(__file__).resolve().parent / "log_500MB_聚合算法对比")
+DEFAULT_OUTPUT_ROOT = str(Path(__file__).resolve().parent / "log_Q1压测")
 ADAPTIVE_WARMUP_MS = 900
 AGGREGATE_CONFIGURATIONS = (
     ("adaptive-900ms", "adaptive", ADAPTIVE_WARMUP_MS),
@@ -58,7 +57,7 @@ REQUIRED_RUNTIME_FILES = (
 DESCRIPTION = (
     "聚合500MiB算法对比：每轮随机测试adaptive-900ms、adaptive-q1、ecf、adaptive-q2；"
     "三组Adaptive发送端均固定预热900ms。每次聚合后，rmnet_data0和usb0各用original_minrtt下载100MiB。"
-    "每轮12次传输；用--rounds/-m设置轮数，--random-seed复现随机顺序。"
+    "每轮12次传输；在脚本中填写RUN_HOURS，--random-seed可复现随机顺序。"
 )
 
 
@@ -68,8 +67,8 @@ def _load_base():
     if missing:
         raise SystemExit("聚合算法对比缺少配套文件，尚未连接设备：\n"
                          + "\n".join(str(directory / name) for name in missing)
-                         + "\n请同时更新当前仓库test_wht中的配套脚本和辅助模块。")
-    name = "xquic_algorithm_comparison_base"
+                         + "\n请从 test_wht_新版 目录复制配套脚本和辅助模块。")
+    name = "xquic_q1_benchmark_base"
     spec = importlib.util.spec_from_file_location(name, directory / "压测_500MB_GET_FCT.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
@@ -146,6 +145,7 @@ def _add_arguments(parser):
                         help="相同轮数与种子可复现顺序；默认自动随机，并保存到experiment_config.json")
     # Replace generic before/after and 1GiB wording inherited from the shared parser.
     for option, help_text in {
+        "--rounds": "此入口按 RUN_HOURS 运行，指定轮数会报错",
         "--single-link-remote-path": "单链路100MiB源文件URL，默认%(default)s；聚合使用--remote-path的500MiB文件",
         "--order": "本入口固定agg,rmnet,usb：每次聚合后测两条单链路",
         "--execution-mode": "本入口固定round-robin，每轮随机测试四种聚合配置",
@@ -161,7 +161,7 @@ def parse_args(argv=None):
     base._apply_defaults()
     schedulers = list(dict.fromkeys(item[1] for item in AGGREGATE_CONFIGURATIONS))
     engine.DEFAULT_SCHEDULERS = tuple(schedulers)
-    engine.DEFAULT_ITERATIONS = DEFAULT_ROUNDS
+    engine.DEFAULT_ITERATIONS = 1  # 先生成一轮用于预检。
     engine.DEFAULT_RETRIES = 0
     engine.DEFAULT_OUTPUT_ROOT = DEFAULT_OUTPUT_ROOT
     engine.DEFAULT_MODE_ORDER = "agg,rmnet,usb"
@@ -174,6 +174,10 @@ def parse_args(argv=None):
         remote_path_help="聚合500MiB源文件，默认/upload/1-500MiB；须为524288000字节",
         single_link_remote_path=base.DEFAULT_SINGLE_LINK_REMOTE_PATH,
     )
+    if args.iterations_explicit:
+        raise SystemExit("Q1压测脚本按 RUN_HOURS 运行，请移除 --rounds、-m 或 --iterations")
+    if type(RUN_HOURS) not in (int, float) or not 0 < RUN_HOURS <= TIMEOUT_MAX / 3600:
+        raise SystemExit("请在 Q1压测脚本.py 顶部将 RUN_HOURS 设为有效的正数（小时），例如 2.5")
     if args.scheduler is not None or set(args.schedulers) != set(schedulers):
         raise SystemExit("本入口固定对比adaptive-900ms、adaptive-q1、ecf、adaptive-q2")
     if args.warmup_cycles or args.adaptive_warmup_seconds is not None:
@@ -182,14 +186,8 @@ def parse_args(argv=None):
         raise SystemExit("本入口每轮随机排列四种配置，请保留execution-mode=round-robin、sequence=fixed")
     if args.order != ["agg", "rmnet", "usb"]:
         raise SystemExit("本入口固定每次聚合后插测rmnet_data0、usb0；--order须为agg,rmnet,usb")
-    args.run_time_seconds = None
-    if RUN_HOURS is not None:
-        if type(RUN_HOURS) not in (int, float) or not 0 < RUN_HOURS <= TIMEOUT_MAX / 3600:
-            raise SystemExit("RUN_HOURS 须为有效的正数（小时），或设为 None")
-        args.run_time_seconds = RUN_HOURS * 3600
-    args.run_until_deadline = args.run_time_seconds is not None and not args.iterations_explicit
-    if args.run_until_deadline:
-        args.iterations = 1  # 先生成一轮用于预检，其余按需生成。
+    args.run_time_seconds = RUN_HOURS * 3600
+    args.run_until_deadline = True
     args.sweep_rounds = args.iterations
     args.show_sweep_round_progress = True
     if args.random_seed is None:
@@ -243,13 +241,8 @@ def _comparison_rounds(args):
 
 def build_test_plan(args):
     args.round_algorithm_orders = []
-    rounds = _comparison_rounds(args)
-    plan = []
-    for _ in range(args.iterations):
-        plan.extend(next(rounds))
-    if args.run_until_deadline:
-        args._extra_rounds = rounds
-    return plan
+    args._extra_rounds = _comparison_rounds(args)
+    return next(args._extra_rounds)
 
 
 def write_experiment_plan(root, session, args, plan):
@@ -259,7 +252,7 @@ def write_experiment_plan(root, session, args, plan):
     aggregate_count = sum(case.mode == "agg" for case in plan)
     config.update(
         script_entrypoint=Path(__file__).name, rounds=args.iterations,
-        run_hours=RUN_HOURS, round_limit=None if args.run_until_deadline else args.iterations,
+        run_hours=RUN_HOURS, round_limit=None,
         random_seed=args.random_seed, round_algorithm_orders=args.round_algorithm_orders,
         algorithm_configurations=[dict(label=label, scheduler=name, warmup_ms=warmup,
                                        adaptive_arrival_mode=engine.arrival_benchmark.server_mode(args, name))
@@ -276,12 +269,8 @@ def write_experiment_plan(root, session, args, plan):
         planned_single_link_transfers=len(plan) - aggregate_count,
     )
     path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-    if args.run_until_deadline:
-        engine.LOG.info("随机种子=%s；按时限 %.6g 小时运行，已生成 %s 轮计划",
-                        args.random_seed, RUN_HOURS, args.iterations)
-    else:
-        engine.LOG.info("随机种子=%s；每轮4次500MiB聚合＋8次100MiB单链路，共%s轮",
-                        args.random_seed, args.iterations)
+    engine.LOG.info("随机种子=%s；按时限 %.6g 小时运行，已生成 %s 轮计划",
+                    args.random_seed, RUN_HOURS, args.iterations)
 
 
 def _status(case, record, started_cases):

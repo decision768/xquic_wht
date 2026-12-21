@@ -443,8 +443,12 @@ class TelemetrySession:
             pending.append(ready)
             worker.start()
         deadline = time.monotonic() + min(60, args.signal_timeout_s * 6)
+        limit = getattr(board, "run_time_limit", None)
         for ready in pending:
-            ready.wait(max(0, deadline - time.monotonic()))
+            remaining = max(0, deadline - time.monotonic())
+            ready.wait(limit.remaining(remaining) if limit is not None else remaining)
+        if limit is not None:
+            limit.remaining()
 
     def begin_attempt(self, run_tag, **metadata):
         self.attempts[run_tag] = dict(run_tag=run_tag, start=time.monotonic(), start_utc=utc_now(), **metadata)
