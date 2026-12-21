@@ -4,8 +4,10 @@ import csv
 import importlib.util
 import io
 import json
+import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +19,7 @@ from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "test_wht/压测_500MB_聚合算法对比.py"
+SOURCE = ROOT / "test_wht/压测_500MB_聚合算法对比_限时与日志高亮.py"
 
 
 def load(name, path):
@@ -39,6 +41,44 @@ def read_csv(path):
 
 
 class AggregateAlgorithmComparison(unittest.TestCase):
+    def test_console_highlights_fields_without_changing_log_text(self):
+        samples = [
+            ("========== measured 第 5/10 轮 算法=adaptive-q1 ==========",
+             {"第 5/10 轮": 96, "adaptive-q1": 93}),
+            ("========== measured 第 5 轮 算法=ecf ==========", {"第 5 轮": 96, "ecf": 93}),
+            ("========== measured 第 5 轮 算法=original_minrtt ==========",
+             {"第 5 轮": 96, "original_minrtt": 93}),
+            ("云端API服务端已就绪: pid=42 scheduler=adaptive-q2-900ms max_connections=128", {}),
+            ("开始测试: round=5 baseline_position=after_adaptive-q1 调度算法=original_minrtt 拥塞算法=bbr", {}),
+            ("GET FCT: scheduler=adaptive-q1 round=5 get_fct_mbps=218.66275", {}),
+            ("测试成功: scheduler=adaptive-q1 time_ms=19181.611 mbps=218.663 metric=fixture",
+             {"218.663": 92}),
+            ("测试失败: scheduler=adaptive-q2 round=5 reason=fixture", {}),
+            ("measured_fixture: client_scheduler=adaptive cc=bbr server=adaptive-q2", {}),
+        ]
+        plain_formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+        formatter = entry._ComparisonConsoleFormatter(plain_formatter)
+        for message, highlights in samples:
+            with self.subTest(message=message):
+                record = logging.LogRecord("fixture", logging.INFO, __file__, 1, message, (), None)
+                colored = formatter.format(record)
+                self.assertEqual(re.sub(r"\x1b\[[0-9;]+m", "", colored), plain_formatter.format(record))
+                matches = re.findall(r"\x1b\[1;(\d+)m(.*?)\x1b\[0m", colored)
+                self.assertEqual([(name, int(color)) for color, name in matches], list(highlights.items()))
+
+    def test_redirected_console_keeps_plain_output(self):
+        console = io.StringIO()
+        handlers, level = core.LOG.handlers[:], core.LOG.level
+        try:
+            with redirect_stdout(console):
+                core.configure_console_logging()
+                core.LOG.info("测试成功: scheduler=%s mbps=%s", "adaptive-q1", "218.663")
+            self.assertIn("INFO 测试成功: scheduler=adaptive-q1 mbps=218.663", console.getvalue())
+            self.assertNotIn("\x1b[", console.getvalue())
+        finally:
+            core.LOG.handlers[:] = handlers
+            core.LOG.setLevel(level)
+
     def test_copied_entry_reports_missing_dependency_then_runs_in_another_directory(self):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder) / "test"
