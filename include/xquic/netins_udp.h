@@ -326,6 +326,14 @@ typedef struct netins_udp_path_statis_s {
     uint64_t reserved[4];
 } netins_udp_path_statis_t;
 
+/* Stream client path snapshot reserved[] indices. Counters include QUIC
+ * overhead. Check VALID before using them with an older runtime. */
+enum {
+    NETINS_UDP_PATH_TX_VALID = 0,
+    NETINS_UDP_PATH_WIRE_BYTES = 1,
+    NETINS_UDP_PATH_RETRANS_BYTES = 2
+};
+
 #define NETINS_UDP_PATH_STATIS_INITIALIZER \
     { sizeof(netins_udp_path_statis_t), NETINS_UDP_API_VERSION, UINT64_MAX, \
       0, 0, 0, {0}, {0}, {0}, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0} }
@@ -471,6 +479,15 @@ typedef struct netins_udp_stream_snapshot_s {
     uint64_t app_error_code;
     uint64_t reserved[6];
 } netins_udp_stream_snapshot_t;
+
+/* Stream receiver snapshot reserved[] indices. Only completed records
+ * blocked by an earlier logical offset contribute to the wait counters. */
+enum {
+    NETINS_UDP_REORDER_VALID = 0,
+    NETINS_UDP_REORDER_WAIT_COUNT = 1,
+    NETINS_UDP_REORDER_WAIT_SUM_US = 2,
+    NETINS_UDP_REORDER_WAIT_MAX_US = 3
+};
 
 #define NETINS_UDP_STREAM_SNAPSHOT_INITIALIZER \
     { sizeof(netins_udp_stream_snapshot_t), NETINS_UDP_API_VERSION, \

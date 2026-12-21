@@ -38,6 +38,9 @@ struct xqc_observer_s {
     uint64_t body_hol_at_last_us, body_peak_at_last_bytes;
     uint64_t flow_block_checks, stream_flow_block_checks;
 };
+/* Caller holds the engine lock. Does not require file observer attachment. */
+int xqc_observer_read_path_tx(xqc_engine_t *, const xqc_cid_t *, uint64_t,
+    uint64_t *wire, uint64_t *retrans, uint64_t *reinjected);
 void xqc_observer_stream_update(xqc_stream_t *, uint64_t, uint64_t);
 void xqc_observer_stream_end(xqc_stream_t *, const char *);
 void xqc_observer_destroy(xqc_connection_t *);

@@ -1474,6 +1474,10 @@ netins_udp_stream_get_snapshot(netins_udp_stream_t *stream,
     snapshot->reorder_bytes = backend_snapshot.reorder_bytes;
     snapshot->reorder_capacity = backend_snapshot.reorder_capacity;
     snapshot->reorder_high_water = backend_snapshot.reorder_high_water;
+    snapshot->reserved[NETINS_UDP_REORDER_VALID] = 1;
+    snapshot->reserved[NETINS_UDP_REORDER_WAIT_COUNT] = backend_snapshot.reorder_wait_count;
+    snapshot->reserved[NETINS_UDP_REORDER_WAIT_SUM_US] = backend_snapshot.reorder_wait_sum_us;
+    snapshot->reserved[NETINS_UDP_REORDER_WAIT_MAX_US] = backend_snapshot.reorder_wait_max_us;
     snapshot->records_enqueued = backend_snapshot.records_enqueued;
     snapshot->records_submitted = backend_snapshot.records_submitted;
     snapshot->records_received = backend_snapshot.records_received;
@@ -1556,6 +1560,9 @@ netins_udp_copy_path_statis(netins_udp_path_statis_t *destination,
     destination->bytes_sent = source->bytes_sent;
     destination->bytes_received = source->bytes_received;
     destination->reinjected_bytes_sent = source->reinjected_bytes_sent;
+    destination->reserved[NETINS_UDP_PATH_TX_VALID] = source->tx_valid;
+    destination->reserved[NETINS_UDP_PATH_WIRE_BYTES] = source->wire_bytes;
+    destination->reserved[NETINS_UDP_PATH_RETRANS_BYTES] = source->retrans_bytes;
     destination->reinjected_bytes_received =
         source->reinjected_bytes_received;
     destination->effective_bytes_received =

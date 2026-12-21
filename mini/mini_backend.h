@@ -60,6 +60,7 @@ typedef struct mini_backend_path_snapshot_s {
     uint64_t reinjected_bytes_received;
     uint64_t effective_bytes_received;
     uint64_t srtt_us;
+    uint64_t tx_valid, wire_bytes, retrans_bytes;
 } mini_backend_path_snapshot_t;
 
 typedef struct mini_backend_snapshot_s {
@@ -176,6 +177,7 @@ typedef struct mini_backend_stream_snapshot_s {
     uint64_t lane_payload_received[MINI_BACKEND_STREAM_LANE_COUNT];
     int last_error;
     uint64_t app_error_code;
+    uint64_t reorder_wait_count, reorder_wait_sum_us, reorder_wait_max_us;
 } mini_backend_stream_snapshot_t;
 
 void mini_backend_config_init(mini_backend_config_t *config);

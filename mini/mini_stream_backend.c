@@ -146,6 +146,7 @@ struct mini_backend_stream_s {
     size_t send_queue_charge;
     size_t send_queue_high_water;
     size_t reorder_high_water;
+    uint64_t reorder_wait_count, reorder_wait_sum_us, reorder_wait_max_us;
     uint64_t records_enqueued;
     uint64_t records_submitted;
     uint64_t records_received;
@@ -1459,6 +1460,9 @@ mini_backend_stream_get_snapshot(mini_backend_stream_t *stream,
         + stream->delivery_queue_bytes;
     snapshot->reorder_capacity = stream->receive_queue_limit;
     snapshot->reorder_high_water = stream->reorder_high_water;
+    snapshot->reorder_wait_count = stream->reorder_wait_count;
+    snapshot->reorder_wait_sum_us = stream->reorder_wait_sum_us;
+    snapshot->reorder_wait_max_us = stream->reorder_wait_max_us;
     snapshot->records_enqueued = stream->records_enqueued;
     snapshot->records_submitted = stream->records_submitted;
     snapshot->records_received = stream->records_received;
@@ -1713,6 +1717,12 @@ static int
 mini_stream_insert_receive_locked(mini_backend_stream_t *stream,
     mini_stream_reorder_chunk_t *chunk)
 {
+    /* Exclude partial records and delivery-worker time. All records unblocked
+     * by this insertion become ready at the same timestamp. */
+    uint64_t arrived = mini_stream_now();
+    if (chunk->offset > stream->reorder.next_offset) {
+        chunk->blocked_since_us = arrived;
+    }
     int ret = mini_stream_reorder_insert(&stream->reorder, chunk);
     if (ret != 0) {
         mini_stream_reorder_discard(&stream->reorder, chunk);
@@ -1722,6 +1732,14 @@ mini_stream_insert_receive_locked(mini_backend_stream_t *stream,
     while ((ready = mini_stream_reorder_pop_ready(&stream->reorder)) != NULL) {
         if (stream->start_time_us == 0) {
             stream->start_time_us = mini_stream_now();
+        }
+        if (ready->blocked_since_us && arrived >= ready->blocked_since_us) {
+            uint64_t wait = arrived - ready->blocked_since_us;
+            stream->reorder_wait_count++;
+            stream->reorder_wait_sum_us += wait;
+            if (wait > stream->reorder_wait_max_us) {
+                stream->reorder_wait_max_us = wait;
+            }
         }
         ready->next = NULL;
         if (stream->delivery_tail == NULL) {

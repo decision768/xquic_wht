@@ -171,11 +171,24 @@ if(XQC_ENABLE_MINI_API)
         ../demo/netins_udp_stream_client.c)
     add_executable(netins_udp_stream_server
         ../demo/netins_udp_stream_server.c)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(netins_udp_video_client
+            ../demo/netins_udp_video_client.c
+            ../demo/video_source.c)
+        add_executable(netins_udp_video_server
+            ../demo/netins_udp_video_server.c
+            ../demo/video_playback.c)
+    endif()
     foreach(target_name
         netins_udp_mini_api_client
         netins_udp_mini_api_server
         netins_udp_stream_client
-        netins_udp_stream_server)
+        netins_udp_stream_server
+        netins_udp_video_client
+        netins_udp_video_server)
+        if(NOT TARGET ${target_name})
+            continue()
+        endif()
         target_include_directories(${target_name} PRIVATE
             "${CMAKE_SOURCE_DIR}/include")
         target_link_libraries(${target_name}

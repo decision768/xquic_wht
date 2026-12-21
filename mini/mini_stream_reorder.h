@@ -11,6 +11,7 @@ struct mini_stream_reorder_chunk_s {
     uint64_t offset;
     size_t length;
     size_t received;
+    uint64_t blocked_since_us;
     unsigned char data[];
 };
 

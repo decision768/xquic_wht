@@ -26,6 +26,22 @@ observer_conn(xqc_engine_t *engine, const xqc_cid_t *cid)
     return engine && cid ? xqc_engine_conns_hash_find(engine, cid, 's') : NULL;
 }
 
+int
+xqc_observer_read_path_tx(xqc_engine_t *engine, const xqc_cid_t *cid,
+    uint64_t id, uint64_t *wire, uint64_t *retrans, uint64_t *reinjected)
+{
+    xqc_connection_t *conn = observer_conn(engine, cid);
+    xqc_path_ctx_t *path = conn ? xqc_conn_find_path_by_path_id(conn, id) : NULL;
+    if (!path || !path->path_send_ctl) {
+        return 0;
+    }
+    const xqc_send_ctl_t *ctl = path->path_send_ctl;
+    *wire = ctl->ctl_bytes_send;
+    *retrans = ctl->ctl_retrans_bytes_send;
+    *reinjected = ctl->ctl_reinjected_bytes_send;
+    return 1;
+}
+
 void
 xqc_observer_on_packet_sent(xqc_send_ctl_t *ctl, const xqc_packet_out_t *packet)
 {

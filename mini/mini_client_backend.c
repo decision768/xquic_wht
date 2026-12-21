@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "mini_client.h"
+#include "src/transport/xqc_observer.h"
 #include "mini_stream_backend.h"
 
 #if MINI_BACKEND_MAX_INTERFACES > MAX_PATH_CNT
@@ -829,6 +830,11 @@ mini_backend_client_get_snapshot(mini_backend_client_t *client,
         path->effective_bytes_received =
             source->path_recv_effective_bytes;
         path->srtt_us = source->path_srtt;
+        if (client->args->stream_api_enabled) {
+            path->tx_valid = xqc_observer_read_path_tx(client->ctx.engine,
+                &client->connection->cid, path->path_id, &path->wire_bytes,
+                &path->retrans_bytes, &path->reinjected_bytes_sent);
+        }
 
         for (int slot = 0; slot < MAX_PATH_CNT; slot++) {
             const xqc_mini_cli_user_path_t *user_path =
