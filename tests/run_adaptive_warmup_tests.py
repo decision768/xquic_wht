@@ -53,6 +53,10 @@ int netins_udp_set_opt(netins_udp_t *handle, int option, const void *value, size
     return 0;
 }
 """ + structure + "\n" + "\n".join(function(text, name) for name in names)
+    if role == "server":
+        quota = (ROOT / "src/transport/scheduler/xqc_scheduler_quota.c").read_text(encoding="utf-8")
+        source = ("#include <stdint.h>\nuint32_t xqc_quota_configured_us(void);\n" + source
+                  + "\n#define XQC_QUOTA_DEFAULT_QUEUE_US 10000\n" + function(quota, "xqc_quota_configured_us"))
     base = ['"app", "--root", "/tmp"'] if role == "server" else [
         '"app", "--post", "--local", "input", "--remote", "/upload/input", "--scheduler", "adaptive"']
     args = ", ".join(base)
@@ -95,6 +99,9 @@ int main(void)
     char *v2[] = {"app", "--root", "/tmp", "--scheduler", "adaptive-q2", "--adaptive-warmup-seconds", "2"};
     assert(parse_args(sizeof(v2)/sizeof(v2[0]), v2, &options) == 0);
     assert(options.adaptive_warmup_us == 2000000);
+    char *quota[] = {"app", "--root", "/tmp", "--scheduler", "quota", "--adaptive-warmup-seconds", "0.9"};
+    assert(parse_args((int)(sizeof(quota)/sizeof(*quota)), quota, &options) == 0);
+    assert(options.scheduler == NETINS_UDP_SCHEDULER_QUOTA && options.adaptive_warmup_us == 900000);
 """
     else:
         source += """

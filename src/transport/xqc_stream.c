@@ -895,6 +895,7 @@ xqc_stream_close(xqc_stream_t *stream)
             stream->stream_id, stream->stream_state_send, stream->stream_state_recv, conn, xqc_conn_state_2_str(conn->conn_state));
 
     xqc_arrival_stream_close(conn, stream->stream_id);
+    stream->quota_get_body = 0;
     XQC_STREAM_CLOSE_MSG(stream, "local reset");
 
     if (stream->stream_state_send >= XQC_SEND_STREAM_ST_RESET_SENT) {

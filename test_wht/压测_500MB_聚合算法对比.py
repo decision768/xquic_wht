@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """四种聚合配置随机对比：每次聚合500MiB，随后两条单链路各传100MiB。
 
-每轮包含 adaptive-900ms、adaptive-q1、ecf、adaptive-q2 各一次。三个 Adaptive 组的发送端均预热 900 ms。
+每轮默认包含 adaptive-900ms、quota、ecf、adaptive-q2 各一次。除 ECF 外均预热 900 ms。
 每次聚合之后固定插入 rmnet_data0、usb0 各一次 original_minrtt 单链路测速。
 一轮共4次聚合、8次单链路；轮数可修改 DEFAULT_ROUNDS 或使用 -m / --rounds。
 每轮重新打乱聚合顺序，相邻轮次排列不重复；随机种子和完整顺序写入实验计划。
@@ -37,12 +37,8 @@ DEFAULT_ROUNDS = 1
 DEFAULT_RANDOM_SEED = None  # None每次随机；整数种子可复现相同轮数的计划。
 DEFAULT_OUTPUT_ROOT = str(Path(__file__).resolve().parent / "log_500MB_聚合算法对比")
 ADAPTIVE_WARMUP_MS = 900
-AGGREGATE_CONFIGURATIONS = (
-    ("adaptive-900ms", "adaptive", ADAPTIVE_WARMUP_MS),
-    ("adaptive-q1", "adaptive-q1", ADAPTIVE_WARMUP_MS),
-    ("ecf", "ecf", None),
-    ("adaptive-q2", "adaptive-q2", ADAPTIVE_WARMUP_MS),
-)
+QUEUE_SCHEDULER = "quota"  # 如需切回原 Q1，改为 "adaptive-q1"。
+QUEUE_HORIZON_US = 10_000  # QUOTA 和备用 Q1 共用的默认队列时窗，单位为 µs。
 FILE_BYTES = 500 * 1024 * 1024
 SINGLE_LINK_FILE_BYTES = 100 * 1024 * 1024
 REQUIRED_RUNTIME_FILES = (
@@ -50,8 +46,8 @@ REQUIRED_RUNTIME_FILES = (
     "adaptive_warmup_observability.py", "new_roadtest_observability_fct.py", "benchmark_telemetry.py",
 )
 DESCRIPTION = (
-    "聚合500MiB算法对比：每轮随机测试adaptive-900ms、adaptive-q1、ecf、adaptive-q2；"
-    "三组Adaptive发送端均固定预热900ms。每次聚合后，rmnet_data0和usb0各用original_minrtt下载100MiB。"
+    "聚合500MiB算法对比：每轮随机测试adaptive-900ms、quota（可切回adaptive-q1）、ecf、adaptive-q2；"
+    "除ECF外均固定预热900ms。每次聚合后，rmnet_data0和usb0各用original_minrtt下载100MiB。"
     "每轮12次传输；用--rounds/-m设置轮数，--random-seed复现随机顺序。"
 )
 
@@ -104,8 +100,16 @@ def parse_args(argv=None):
     if not required.issubset(inspect.signature(base._parse_base_args).parameters):
         raise SystemExit(f"共用引擎版本不匹配：{engine.__file__}；请同步更新同目录配套脚本")
     base._apply_defaults()
-    schedulers = list(dict.fromkeys(item[1] for item in AGGREGATE_CONFIGURATIONS))
-    engine.DEFAULT_SCHEDULERS = tuple(schedulers)
+    if QUEUE_SCHEDULER not in engine.arrival_benchmark.QUEUE_SCHEDULERS:
+        raise SystemExit('QUEUE_SCHEDULER 必须是 "quota" 或 "adaptive-q1"')
+    configurations = (
+        ("adaptive-900ms", "adaptive", ADAPTIVE_WARMUP_MS),
+        (QUEUE_SCHEDULER, QUEUE_SCHEDULER, ADAPTIVE_WARMUP_MS),
+        ("ecf", "ecf", None),
+        ("adaptive-q2", "adaptive-q2", ADAPTIVE_WARMUP_MS),
+    )
+    schedulers = tuple(item[1] for item in configurations)
+    engine.DEFAULT_SCHEDULERS = schedulers
     engine.DEFAULT_ITERATIONS = DEFAULT_ROUNDS
     engine.DEFAULT_RETRIES = 0
     engine.DEFAULT_OUTPUT_ROOT = DEFAULT_OUTPUT_ROOT
@@ -120,9 +124,20 @@ def parse_args(argv=None):
         single_link_remote_path=base.DEFAULT_SINGLE_LINK_REMOTE_PATH,
     )
     if args.scheduler is not None or set(args.schedulers) != set(schedulers):
-        raise SystemExit("本入口固定对比adaptive-900ms、adaptive-q1、ecf、adaptive-q2")
+        raise SystemExit(f"本入口固定对比 adaptive-900ms、{QUEUE_SCHEDULER}、ecf、adaptive-q2")
+    queue_option = "quota_us" if QUEUE_SCHEDULER == "quota" else "adaptive_q1_us"
+    unused_option = "adaptive_q1_us" if QUEUE_SCHEDULER == "quota" else "quota_us"
+    if getattr(args, unused_option) is not None:
+        raise SystemExit(f"当前使用 {QUEUE_SCHEDULER}，队列时窗请使用 --{queue_option.replace('_', '-')}")
+    if getattr(args, queue_option) is None:
+        setattr(args, queue_option, QUEUE_HORIZON_US)
+    try:
+        engine.arrival_benchmark.configuration(args)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    args.aggregate_configurations = configurations
     if args.warmup_cycles or args.adaptive_warmup_seconds is not None:
-        raise SystemExit("本入口固定三组Adaptive均预热900ms，不另加预跑；请保持--warmup-cycles 0")
+        raise SystemExit("本入口固定除ECF外均预热900ms，不另加预跑；请保持--warmup-cycles 0")
     if args.execution_mode != "round-robin" or args.sequence != "fixed":
         raise SystemExit("本入口每轮随机排列四种配置，请保留execution-mode=round-robin、sequence=fixed")
     if args.order != ["agg", "rmnet", "usb"]:
@@ -142,7 +157,7 @@ def build_test_plan(args):
     plan, previous_order = [], None
     args.round_algorithm_orders = []
     for number in range(1, args.iterations + 1):
-        order = list(AGGREGATE_CONFIGURATIONS)
+        order = list(args.aggregate_configurations)
         rng.shuffle(order)
         while len(order) > 1 and order == previous_order:
             rng.shuffle(order)
@@ -186,7 +201,7 @@ def write_experiment_plan(root, session, args, plan):
         random_seed=args.random_seed, round_algorithm_orders=args.round_algorithm_orders,
         algorithm_configurations=[dict(label=label, scheduler=name, warmup_ms=warmup,
                                        adaptive_arrival_mode=engine.arrival_benchmark.server_mode(args, name))
-                                  for label, name, warmup in AGGREGATE_CONFIGURATIONS],
+                                  for label, name, warmup in args.aggregate_configurations],
         execution_order="shuffle_configurations_each_round_then_aggregate_rmnet_usb",
         randomization_policy="no_identical_adjacent_round_orders",
         single_link_scope="rmnet_then_usb_after_every_aggregate_including_last",

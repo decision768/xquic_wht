@@ -1,4 +1,5 @@
 #include "src/transport/scheduler/xqc_scheduler_adaptive_v2.h"
+#include "src/transport/scheduler/xqc_scheduler_quota.h"
 /**
  * @copyright Copyright (c) 2022, Alibaba Group Holding Limited
  */
@@ -256,7 +257,10 @@ xqc_packet_out_get_and_insert_send(xqc_send_queue_t *send_queue, enum xqc_pkt_ty
 void
 xqc_packet_out_destroy(xqc_packet_out_t *packet_out)
 {
-    if (packet_out->po_arrival_owner) xqc_arrival_packet_gone(packet_out->po_arrival_owner, packet_out);
+    if (packet_out->po_arrival_owner) {
+        xqc_arrival_packet_gone(packet_out->po_arrival_owner, packet_out);
+        xqc_quota_packet_done(packet_out->po_arrival_owner, packet_out, 0);
+    }
     xqc_free(packet_out->po_buf);
     xqc_free(packet_out);
 }
@@ -1249,7 +1253,11 @@ xqc_write_stream_frame_to_packet(xqc_connection_t *conn,
         xqc_maybe_recycle_packet_out(packet_out, conn);
         return n_written;
     }
-    xqc_arrival_frame_written(stream, packet_out, *send_data_written);
+    if (xqc_quota_active(stream->stream_conn)) {
+        xqc_quota_frame_written(stream, packet_out, *send_data_written);
+    } else {
+        xqc_arrival_frame_written(stream, packet_out, *send_data_written);
+    }
     stream->stream_send_offset += *send_data_written;
     stream->stream_conn->conn_flow_ctl.fc_data_sent += *send_data_written;
     packet_out->po_used_size += n_written;

@@ -294,6 +294,8 @@ netins_udp_scheduler_name(int scheduler)
         return "adaptive";
     case NETINS_UDP_SCHEDULER_ADAPTIVE_Q2:
         return "adaptive-q2";
+    case NETINS_UDP_SCHEDULER_QUOTA:
+        return "quota";
     case NETINS_UDP_SCHEDULER_FASTPROBE5:
         return "fastprobe5";
     case NETINS_UDP_SCHEDULER_FASTPROBE10:
@@ -511,6 +513,9 @@ netins_udp_set_opt(netins_udp_t *handle, int option,
             handle->backend_config.has_scheduler = 0;
             handle->backend_config.scheduler[0] = '\0';
             break;
+        }
+        if (scheduler == NETINS_UDP_SCHEDULER_QUOTA && handle->role != NETINS_UDP_ROLE_SERVER) {
+            return netins_udp_set_error(handle, EINVAL, "quota requires a server handle");
         }
         const char *name = netins_udp_scheduler_name(scheduler);
         if (name == NULL) {

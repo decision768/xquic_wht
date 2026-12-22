@@ -1,4 +1,5 @@
 #include "src/transport/scheduler/xqc_scheduler_adaptive_v2.h"
+#include "src/transport/scheduler/xqc_scheduler_quota.h"
 /**
  * @copyright Copyright (c) 2022, Alibaba Group Holding Limited
  */
@@ -456,6 +457,7 @@ void
 xqc_send_ctl_reset(xqc_send_ctl_t *send_ctl)
 {
     xqc_arrival_path_reset(send_ctl->ctl_conn, send_ctl->ctl_path->path_id);
+    xqc_quota_path_reset(send_ctl->ctl_conn, send_ctl->ctl_path->path_id);
     xqc_connection_t *conn = send_ctl->ctl_conn;
     xqc_path_ctx_t *path = send_ctl->ctl_path;
 

@@ -109,7 +109,8 @@ typedef enum netins_udp_scheduler_e {
     NETINS_UDP_SCHEDULER_ECF = 15,
     NETINS_UDP_SCHEDULER_ORIGINAL_MINRTT = 16,
     NETINS_UDP_SCHEDULER_ADAPTIVE_Q2 = 17,
-    NETINS_UDP_SCHEDULER_ADAPTIVE_V2 = NETINS_UDP_SCHEDULER_ADAPTIVE_Q2
+    NETINS_UDP_SCHEDULER_ADAPTIVE_V2 = NETINS_UDP_SCHEDULER_ADAPTIVE_Q2,
+    NETINS_UDP_SCHEDULER_QUOTA = 18
 } netins_udp_scheduler_t;
 
 typedef enum netins_udp_congestion_control_e {
@@ -140,7 +141,7 @@ typedef enum netins_udp_opt_e {
     NETINS_UDP_OPT_OBSERVER_V2 = 14,
     NETINS_UDP_OPT_ADAPTIVE_ARRIVAL_V1 = 15,
     /* uint64_t microseconds. 0 preserves legacy 500--800 ms warmup;
-     * positive values select a fixed warmup duration for adaptive/adaptive-q2.
+     * positive values select a fixed warmup duration for adaptive/adaptive-q2/quota.
      * Set on the sender before connect/listen (GET: server; POST: client).
      */
     NETINS_UDP_OPT_ADAPTIVE_WARMUP_US = 16

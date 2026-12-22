@@ -5,7 +5,7 @@ import re
 
 EVENTS = {"warmup_start", "warmup_end", "primary_select", "primary_change",
           "role_change", "control_update", "path_state_change", "path_map"}
-ADAPTIVE_SCHEDULERS = ("adaptive", "adaptive-q1", "adaptive-q2", "adaptive-v2")
+ADAPTIVE_SCHEDULERS = ("adaptive", "adaptive-q1", "adaptive-q2", "adaptive-v2", "quota")
 SCORE_FIELDS = ("score", "score_est_bw_Bps", "delivery_ema_Bps", "capacity_ema_Bps",
                 "score_srtt_us", "score_min_srtt_us", "score_queue_ratio", "score_loss_proxy_pct")
 

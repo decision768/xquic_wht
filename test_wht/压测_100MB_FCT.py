@@ -2219,17 +2219,22 @@ def validate_server_scheduler_support(server: SSHRemote, args) -> None:
         f"cd -- {q(args.server_dir)} && {q(args.server_executable)} --help",
         timeout_s=20,
     )
+    scheduler_help = re.search(r"^\s*--scheduler\s+[^\r\n]+", result.diagnostic_output, re.MULTILINE)
+    quota_requested = (arrival_benchmark.QUOTA_SCHEDULER in (getattr(args, "schedulers", None) or ())
+                       or getattr(args, "scheduler", None) == arrival_benchmark.QUOTA_SCHEDULER)
     if (
         result.timed_out
         or result.truncated
         or result.exit_code not in (0, 1)
-        or re.search(r"^\s*--scheduler\s+", result.diagnostic_output, re.MULTILINE) is None
+        or scheduler_help is None
     ):
         raise RuntimeError(
             "服务端不支持 --scheduler 或无法读取其用法；"
             "请先在原构建环境编译并部署配套服务端。未开始传输。\n"
             + result.diagnostic_output[-2000:]
         )
+    if quota_requested and not re.search(r"\bquota\b", scheduler_help.group(0)):
+        raise RuntimeError("服务端不支持 quota，请编译并部署配套服务端。未开始传输。")
 
 
 def scheduler_log_label(scheduler: str, warmup_us: Optional[int] = None) -> str:
@@ -2325,14 +2330,20 @@ def start_server_quiet(
                 )
                 if match is not None:
                     actual_scheduler = match.group(1)
-                    if scheduler in arrival_benchmark.ARRIVAL_SCHEDULERS:
-                        expected_mode = arrival_benchmark.server_mode(args, scheduler)
-                        if f"adaptive_arrival scheduler=adaptive-q2 mode={expected_mode} " not in startup.output:
-                            raise RuntimeError("adaptive-q2 mode was not confirmed in server startup")
-                    if actual_scheduler != arrival_benchmark.resolved_scheduler(scheduler):
+                    resolved_scheduler = arrival_benchmark.resolved_scheduler(scheduler)
+                    if actual_scheduler != resolved_scheduler:
                         raise RuntimeError(
                             f"服务端算法不匹配：计划={scheduler}，启动输出={actual_scheduler}"
                         )
+                    if scheduler in arrival_benchmark.ARRIVAL_SCHEDULERS:
+                        expected_mode = arrival_benchmark.server_mode(args, scheduler)
+                        if f"adaptive_arrival scheduler={resolved_scheduler} mode={expected_mode} " not in startup.output:
+                            raise RuntimeError(f"服务端未确认 {resolved_scheduler} 调度模式")
+                    if scheduler == arrival_benchmark.QUOTA_SCHEDULER:
+                        expected_quota = arrival_benchmark.configuration(args)["quota_queue_us"]
+                        quota_line = re.search(r"^quota queue_us=(\d+)[ \t]*\r?$", startup.output, re.MULTILINE)
+                        if quota_line is None or int(quota_line.group(1)) != expected_quota:
+                            raise RuntimeError(f"服务端 QUOTA 队列时窗未确认或不匹配，计划为 {expected_quota} us")
                     expected_warmup = warmup_observability.configuration(args, actual_scheduler)["adaptive_warmup_us"]
                     if expected_warmup is not None:
                         actual_warmup = re.search(r"^adaptive_warmup mode=fixed_duration configured_us=(\d+)[ \t]*\r?$",
@@ -2346,11 +2357,13 @@ def start_server_quiet(
                         digest = server.run(f"sha256sum -- /proc/{pid}/exe", timeout_s=5)
                         tokens = digest.output.split()
                         if not source or digest.exit_code or digest.timed_out or digest.truncated or not tokens or len(tokens[0]) != 64:
-                            raise RuntimeError("Cannot confirm adaptive-q2 source/build identity")
+                            raise RuntimeError(f"无法确认 {resolved_scheduler} 服务端的构建标识")
                         args._arrival_server_build = dict(source_build_id=source.group(1), binary_sha256=tokens[0],
                             adaptive_arrival_mode=expected_mode, resolved_scheduler=actual_scheduler, scheduler_variant=scheduler)
                         if scheduler == arrival_benchmark.Q1_SCHEDULER:
                             args._arrival_server_build["expected_q1_queue_us"] = arrival_benchmark.configuration(args)["q1_queue_us"]
+                        elif scheduler == arrival_benchmark.QUOTA_SCHEDULER:
+                            args._arrival_server_build["expected_quota_queue_us"] = expected_quota
                     LOG.info(
                         "云端API服务端已就绪: pid=%s udp=%s scheduler=%s max_connections=%s",
                         pid, args.quic_port, scheduler_log_label(actual_scheduler, expected_warmup), max_connections,
@@ -3361,7 +3374,7 @@ def write_aggregation_summary(
 SUPPORTED_SCHEDULERS = (
     "default", "minrtt", "original_minrtt", "backup", "balanced", "rap", "act", "bandwidth",
     "fastprobe", "fastprobe5", "fastprobe10", "fastprobe20", "fastonly", "adaptive", "adaptive-q2", "peekaboo",
-    "blest", "ecf", "adaptive-q1",
+    "blest", "ecf", "adaptive-q1", "quota",
 )
 SUPPORTED_CC = ("default", "cubic", "bbr")
 
@@ -3416,12 +3429,14 @@ def build_test_plan(args) -> List[TestCase]:
     arrival_mode = arrival_benchmark.configuration(args)["mode"]  # validate before opening SSH or starting a server
     directions = ("get", "post") if args.direction == "both" else (args.direction,)
     profiles = list(args.schedulers) if args.schedulers else ["legacy"]
-    if (arrival_benchmark.Q1_SCHEDULER in profiles
-            or getattr(args, "scheduler", None) == arrival_benchmark.Q1_SCHEDULER):
-        if directions != ("get",) or "agg" not in args.order:
-            raise ValueError("adaptive-q1 requires aggregate GET")
-    elif getattr(args, "adaptive_q1_us", None) is not None:
-        raise ValueError("--adaptive-q1-us requires --scheduler adaptive-q1 or inclusion in --schedulers")
+    requested_schedulers = set(profiles) | {getattr(args, "scheduler", None)}
+    for scheduler, option in ((arrival_benchmark.Q1_SCHEDULER, "adaptive_q1_us"),
+                              (arrival_benchmark.QUOTA_SCHEDULER, "quota_us")):
+        if scheduler in requested_schedulers:
+            if directions != ("get",) or "agg" not in args.order:
+                raise ValueError(f"{scheduler} requires aggregate GET")
+        elif getattr(args, option, None) is not None:
+            raise ValueError(f"--{option.replace('_', '-')} requires --scheduler {scheduler} or inclusion in --schedulers")
     single_link_order = [mode for mode in args.order if mode != "agg"]
     plan: List[TestCase] = []
     for phase, cycles in (("warmup", args.warmup_cycles), ("measured", args.iterations)):
@@ -3796,7 +3811,8 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                 if not stop_server(server, server_pid, args.server_executable, remote_pidfile, session):
                     raise RuntimeError("无法确认原服务端已停止，拒绝切换算法或开始传输")
                 arrival_benchmark.collect(server, remote_state_dir, log_root,
-                    expected_q1=getattr(args, "_arrival_server_build", {}).get("expected_q1_queue_us"))
+                    expected_q1=getattr(args, "_arrival_server_build", {}).get("expected_q1_queue_us"),
+                    expected_quota=getattr(args, "_arrival_server_build", {}).get("expected_quota_queue_us"))
                 observe(args, "archive_server_log", remote_state_dir)
                 observe(args, "collect")
                 server_started = False
@@ -4304,7 +4320,8 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
             if server_stop_confirmed:
                 cleanup_step("Archive adaptive arrival events", lambda: arrival_benchmark.collect(
                     server, remote_state_dir, log_root,
-                    expected_q1=getattr(args, "_arrival_server_build", {}).get("expected_q1_queue_us")))
+                    expected_q1=getattr(args, "_arrival_server_build", {}).get("expected_q1_queue_us"),
+                    expected_quota=getattr(args, "_arrival_server_build", {}).get("expected_quota_queue_us")))
             cleanup_step("归档服务端日志", lambda: observe(args, "archive_server_log", remote_state_dir))
             cleanup_step("导出观测结果", lambda: observe(args, "finish"))
             # Retry independently even if finish/export or an earlier cleanup

@@ -1,4 +1,5 @@
 #include "src/transport/xqc_observer.h"
+#include "src/transport/scheduler/xqc_scheduler_quota.h"
 #include "src/transport/xqc_conn.h"
 #include "src/transport/xqc_stream.h"
 #include "src/transport/xqc_send_ctl.h"
@@ -595,7 +596,8 @@ observer_paths(xqc_connection_t *conn, char *out, size_t cap)
         observer_inflight_packets(conn, p->path_id, packet_count, sizeof(packet_count));
         char selected[6144] = {0}, metrics[4096] = {0};
         if (!observer_path_metrics(conn, p, metrics, sizeof(metrics))) { o->invalid = 1; }
-        if (!xqc_adaptive_observer_path_json(conn, p->path_id, selected, sizeof(selected))) {
+        if (!xqc_quota_observer_path_json(conn, p->path_id, selected, sizeof(selected))
+            && !xqc_adaptive_observer_path_json(conn, p->path_id, selected, sizeof(selected))) {
             snprintf(selected, sizeof(selected), ",\"score\":null,\"score_missing_reason\":\"no_adaptive_path_state\"");
         }
         int n = snprintf(out + used, cap - used,
@@ -627,11 +629,15 @@ xqc_observer_sample(xqc_engine_t *engine, const xqc_cid_t *cid, const char *kind
     xqc_connection_t *conn = observer_conn(engine, cid);
     if (!conn || !conn->observer) { return; }
     char *paths = conn->observer->paths_record, *scheduler = conn->observer->scheduler_record;
-    if (!strcmp(kind, "end")) { xqc_adaptive_observer_task_end(conn); }
+    if (!strcmp(kind, "end")) {
+        xqc_quota_observer_task_end(conn);
+        xqc_adaptive_observer_task_end(conn);
+    }
     char *body = conn->observer->body_record;
     paths[0] = scheduler[0] = body[0] = 0;
     observer_paths(conn, paths, sizeof(conn->observer->paths_record));
-    if (!xqc_adaptive_observer_json(conn, scheduler, sizeof(conn->observer->scheduler_record))) {
+    if (!xqc_quota_observer_json(conn, scheduler, sizeof(conn->observer->scheduler_record))
+        && !xqc_adaptive_observer_json(conn, scheduler, sizeof(conn->observer->scheduler_record))) {
         const char *name = "other";
         const xqc_scheduler_callback_t *callback = conn->scheduler_callback;
         if (callback != NULL) {
@@ -707,7 +713,8 @@ xqc_observer_scheduler_snapshot(xqc_connection_t *conn, const char *kind, const 
     if (!conn || !conn->observer || conn->observer->task_complete) { return; }
     xqc_observer_t *o = conn->observer;
     observer_paths(conn, o->paths_record, sizeof(o->paths_record));
-    if (!xqc_adaptive_observer_json(conn, o->scheduler_record, sizeof(o->scheduler_record))) {
+    if (!xqc_quota_observer_json(conn, o->scheduler_record, sizeof(o->scheduler_record))
+        && !xqc_adaptive_observer_json(conn, o->scheduler_record, sizeof(o->scheduler_record))) {
         o->invalid = 1;
         return;
     }
@@ -753,7 +760,8 @@ xqc_observer_role(xqc_connection_t *conn, int valid, uint64_t primary,
         char *paths = o->paths_record, *body = o->body_record;
         paths[0] = body[0] = 0;
         observer_paths(conn, paths, sizeof(o->paths_record));
-        const char *scheduler_name = conn->scheduler_callback
+        const char *scheduler_name = xqc_quota_active(conn) ? "quota"
+            : conn->scheduler_callback
             && conn->scheduler_callback->xqc_scheduler_get_path
                 == xqc_adaptive_v2_scheduler_cb.xqc_scheduler_get_path
             ? "adaptive-q2" : "adaptive";

@@ -1,3 +1,4 @@
+#include "src/transport/scheduler/xqc_scheduler_quota.h"
 #include "mini_server.h"
 #include "mini_stream_backend.h"
 #include "../demo/netins_udp_telemetry_json.h"
@@ -124,6 +125,7 @@ xqc_mini_svr_load_config_file(xqc_mini_svr_args_t *args, const char *path)
                 || strcmp(value, "fastprobe20") == 0
                 || strcmp(value, "fastonly") == 0
                 || strcmp(value, "adaptive-q2") == 0
+                || strcmp(value, "quota") == 0
                 || strcmp(value, "adaptive") == 0) {
                 memset(args->quic_cfg.mp_sched, 0, sizeof(args->quic_cfg.mp_sched));
                 strncpy(args->quic_cfg.mp_sched, value, sizeof(args->quic_cfg.mp_sched) - 1);
@@ -564,6 +566,7 @@ xqc_mini_svr_resolve_sched_name(xqc_mini_svr_args_t *args)
         || strcmp(requested, "fastprobe20") == 0
         || strcmp(requested, "fastonly") == 0
         || strcmp(requested, "adaptive-q2") == 0
+        || strcmp(requested, "quota") == 0
         || strcmp(requested, "adaptive") == 0
         || strcmp(requested, "peekaboo") == 0
         || strcmp(requested, "blest") == 0
@@ -618,6 +621,9 @@ xqc_mini_svr_get_sched_cb(xqc_mini_svr_args_t *args)
     }
     else if (strcmp(resolved, "adaptive-q2") == 0) {
         sched = xqc_adaptive_v2_scheduler_cb;
+    }
+    else if (strcmp(resolved, "quota") == 0) {
+        sched = xqc_quota_scheduler_cb;
     }
     else if(strcmp(resolved, "adaptive") == 0){
         sched = xqc_adaptive_scheduler_cb;
@@ -996,7 +1002,11 @@ xqc_mini_svr_free_user_conn(xqc_mini_svr_user_conn_t *user_conn)
         return;
     }
     if (user_conn->arrival_writer) {
-        xqc_arrival_attach_sink(user_conn->ctx->engine, &user_conn->cid, NULL, NULL);
+        if (strcmp(user_conn->ctx->args->quic_cfg.mp_sched, "quota") == 0) {
+            xqc_quota_attach_sink(user_conn->ctx->engine, &user_conn->cid, NULL, NULL);
+        } else {
+            xqc_arrival_attach_sink(user_conn->ctx->engine, &user_conn->cid, NULL, NULL);
+        }
         netins_telemetry_close(user_conn->arrival_writer); user_conn->arrival_writer = NULL;
     }
     mini_observer_stop(&user_conn->observer);

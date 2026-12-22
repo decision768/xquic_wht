@@ -1,3 +1,4 @@
+#include "src/transport/scheduler/xqc_scheduler_quota.h"
 #include <xquic/xqc_observer_clock.h>
 /**
  * @file mini_server_cb.c contains callbacks definitions for mini_server, including:
@@ -1933,7 +1934,8 @@ xqc_mini_svr_h3_conn_create_notify(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid,
             user_conn->api_backend, user_conn);
     }
 
-    if (strcmp(user_conn->ctx->args->quic_cfg.mp_sched, "adaptive-q2") == 0) {
+    int use_quota = strcmp(user_conn->ctx->args->quic_cfg.mp_sched, "quota") == 0;
+    if (use_quota || strcmp(user_conn->ctx->args->quic_cfg.mp_sched, "adaptive-q2") == 0) {
         char arrival_prefix[1400];
         const char *base = user_conn->ctx->args->arrival_config.output_prefix;
         if (!base[0]) base = user_conn->ctx->args->observer_config.output_prefix;
@@ -1942,7 +1944,10 @@ xqc_mini_svr_h3_conn_create_notify(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid,
             (long)getpid(), (unsigned long long)xqc_observer_clock_us());
         user_conn->arrival_writer = netins_telemetry_open(arrival_prefix);
         if (user_conn->arrival_writer) {
-            if (xqc_arrival_attach_sink(user_conn->ctx->engine, cid, netins_telemetry_write, user_conn->arrival_writer)) {
+            int attached = use_quota
+                ? xqc_quota_attach_sink(user_conn->ctx->engine, cid, netins_telemetry_write, user_conn->arrival_writer)
+                : xqc_arrival_attach_sink(user_conn->ctx->engine, cid, netins_telemetry_write, user_conn->arrival_writer);
+            if (attached != 0) {
                 netins_telemetry_close(user_conn->arrival_writer); user_conn->arrival_writer = NULL;
             }
         }
@@ -1967,7 +1972,11 @@ xqc_mini_svr_h3_conn_close_notify(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid,
     }
     xqc_mini_svr_log_mp_active_state_force(user_conn, "h3_conn_close");
     if (user_conn->arrival_writer) {
-        xqc_arrival_attach_sink(user_conn->ctx->engine, &user_conn->cid, NULL, NULL);
+        if (strcmp(user_conn->ctx->args->quic_cfg.mp_sched, "quota") == 0) {
+            xqc_quota_attach_sink(user_conn->ctx->engine, &user_conn->cid, NULL, NULL);
+        } else {
+            xqc_arrival_attach_sink(user_conn->ctx->engine, &user_conn->cid, NULL, NULL);
+        }
         netins_telemetry_close(user_conn->arrival_writer); user_conn->arrival_writer = NULL;
     }
     mini_observer_stop(&user_conn->observer);
@@ -2555,9 +2564,15 @@ xqc_mini_svr_h3_request_read_notify(xqc_h3_request_t *h3_request, xqc_request_no
                 }
             }
             if (user_stream->response_status == 200 && user_stream->use_file_response) {
-                xqc_arrival_register_get(user_conn->ctx->engine, &user_conn->cid,
-                    xqc_h3_stream_id(h3_request), observer_attempt, user_stream->stream_index,
-                    user_stream->response_body_offset, user_stream->response_body_len);
+                if (strcmp(user_conn->ctx->args->quic_cfg.mp_sched, "quota") == 0) {
+                    xqc_quota_register_get(user_conn->ctx->engine, &user_conn->cid,
+                        xqc_h3_stream_id(h3_request), observer_attempt, user_stream->stream_index,
+                        user_stream->response_body_offset, user_stream->response_body_len);
+                } else {
+                    xqc_arrival_register_get(user_conn->ctx->engine, &user_conn->cid,
+                        xqc_h3_stream_id(h3_request), observer_attempt, user_stream->stream_index,
+                        user_stream->response_body_offset, user_stream->response_body_len);
+                }
             }
             xqc_observer_bind(user_conn->ctx->engine, &user_conn->cid,
                 xqc_h3_stream_id(h3_request), observer_attempt, 1, user_stream->stream_index,

@@ -29,7 +29,7 @@ def load(name, path):
 
 entry = load("aggregate_algorithm_comparison_tests", SOURCE)
 core = entry.engine
-LABELS = {"adaptive-900ms", "adaptive-q1", "ecf", "adaptive-q2"}
+LABELS = {"adaptive-900ms", "quota", "ecf", "adaptive-q2"}
 
 
 def read_csv(path):
@@ -113,14 +113,73 @@ class AggregateAlgorithmComparison(unittest.TestCase):
                     self.assertNotIn("--adaptive-warmup-seconds", command)
                 else:
                     self.assertIn("--adaptive-warmup-seconds 0.900000 ", command)
-                if case.scheduler == "adaptive-q1":
-                    self.assertIn("XQC_ADAPTIVE_Q1_US=10000 ", command)
-                    self.assertIn("--scheduler adaptive-q2 ", command)
+                if case.scheduler == "quota":
+                    self.assertIn("XQC_QUOTA_US=10000 ", command)
+                    self.assertIn("XQC_ADAPTIVE_Q1_US=0 ", command)
+                    self.assertIn("--scheduler quota ", command)
                     self.assertIn("--adaptive-arrival-mode off ", command)
                 if case.scheduler == "adaptive-q2":
                     self.assertIn("XQC_ADAPTIVE_Q1_US=0 ", command)
                     self.assertIn("--scheduler adaptive-q2 ", command)
                     self.assertIn("--adaptive-arrival-mode enforce ", command)
+
+    def test_single_switch_retains_legacy_q1_with_the_same_queue_horizon(self):
+        with patch.object(entry, "QUEUE_SCHEDULER", "adaptive-q1"), patch.object(entry, "QUEUE_HORIZON_US", 5000):
+            args = entry.parse_args(["--random-seed", "42"])
+        plan = entry.build_test_plan(args)
+        case = next(case for case in plan if case.scheduler == "adaptive-q1")
+        self.assertNotIn("quota", {case.scheduler for case in plan})
+        self.assertEqual(case.warmup_ms, 900)
+        args.adaptive_warmup_seconds = case.adaptive_warmup_seconds
+        remote = Mock()
+        remote.run.side_effect = RuntimeError("captured server launch")
+        with patch.object(core, "observe", return_value=None), self.assertRaisesRegex(RuntimeError, "captured server launch"):
+            core.start_server_quiet(remote, args, 1, "/tmp/test/server.pid", "test",
+                                    scheduler=case.server_scheduler)
+        command = remote.run.call_args.args[0]
+        self.assertIn("XQC_ADAPTIVE_Q1_US=5000 ", command)
+        self.assertIn("--scheduler adaptive-q2 ", command)
+        self.assertIn("--adaptive-arrival-mode off ", command)
+        self.assertNotIn("XQC_QUOTA_US=", command)
+
+    def test_quota_server_preflight_rejects_legacy_binary(self):
+        args = entry.parse_args([])
+        remote = Mock()
+        remote.run.return_value = core.CommandResult("  --scheduler NAME  Sender scheduler\n", 0, 0)
+        with self.assertRaisesRegex(RuntimeError, "quota"):
+            core.validate_server_scheduler_support(remote, args)
+        remote.run.return_value = core.CommandResult("  --scheduler NAME  Sender scheduler, including quota, ecf\n", 0, 0)
+        core.validate_server_scheduler_support(remote, args)
+
+    def test_quota_startup_confirms_algorithm_and_queue_before_transfer(self):
+        args = entry.parse_args(["--quota-us", "5000"])
+        args.adaptive_warmup_seconds = "0.9"
+        for actual_scheduler, queue_us, error in (
+            ("quota", 5000, None),
+            ("quota", 10000, "QUOTA 队列时窗"),
+            ("adaptive-q2", 5000, "服务端算法不匹配"),
+        ):
+            with self.subTest(scheduler=actual_scheduler, queue_us=queue_us), \
+                    patch.object(core, "observe", return_value=None), patch.object(core, "stop_server") as stop:
+                remote = Mock()
+                startup = (f"listening address=0.0.0.0 port=8443 root=/tmp scheduler={actual_scheduler}\n"
+                           "adaptive_warmup mode=fixed_duration configured_us=900000\n"
+                           f"adaptive_arrival scheduler={actual_scheduler} mode=off model=arrival_proxy_v1\n"
+                           f"quota queue_us={queue_us}\n"
+                           "source_build_id=test\n")
+                remote.run.side_effect = [
+                    core.CommandResult(output, 0, 0)
+                    for output in ("__MINI_SERVER_PID__=123", "__MINI_SERVER_READY__", startup, "a" * 64)
+                ]
+                positional = (remote, args, 1, "/tmp/test/server.pid", "test")
+                if error:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        core.start_server_quiet(*positional, scheduler="quota")
+                    stop.assert_called_once()
+                else:
+                    self.assertEqual(core.start_server_quiet(*positional, scheduler="quota"), 123)
+                    self.assertEqual(args._arrival_server_build["expected_quota_queue_us"], 5000)
+                    stop.assert_not_called()
 
     def test_shuffle_is_reproducible_and_changes_between_rounds(self):
         def plan(seed):
@@ -270,7 +329,7 @@ class AggregateAlgorithmComparison(unittest.TestCase):
             messages = [call.args[0] % call.args[1:] for call in log.call_args_list]
             self.assertTrue(any("第 2/2 轮" in message for message in messages))
             self.assertTrue(any("adaptive-900ms" in message for message in messages))
-            self.assertTrue(any("adaptive-q1" in message for message in messages))
+            self.assertTrue(any("quota" in message for message in messages))
             self.assertTrue(any("adaptive-q2" in message for message in messages))
 
     def test_existing_entry_keeps_its_original_defaults(self):

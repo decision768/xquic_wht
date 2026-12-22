@@ -86,12 +86,21 @@ class ArrivalTools(unittest.TestCase):
                 bench.collect(remote, "/tmp/state", directory)
             self.assertFalse(remote.removed)
 
-    def test_q1_archive_marks_connection_configuration(self):
+    def test_queue_archive_marks_configuration_and_retains_quota_counters(self):
+        for scheduler in ("adaptive-q1", "quota"):
+            with self.subTest(scheduler=scheduler):
+                self.check_queue_archive(scheduler)
+
+    def check_queue_archive(self, scheduler):
+        queue_field = "quota_queue_us" if scheduler == "quota" else "q1_queue_us"
         records = [
-            {"event": "config", "conn_uid": 11, "scheduler_variant": "adaptive-q1", "mode": "off", "q1_queue_us": 5000},
-            {"event": "config", "conn_uid": 22, "scheduler_variant": "adaptive-q1", "mode": "off", "q1_queue_us": 10000},
+            {"event": "config", "conn_uid": 11, "scheduler_variant": scheduler, "mode": "off", queue_field: 5000},
+            {"event": "config", "conn_uid": 22, "scheduler_variant": scheduler, "mode": "off", queue_field: 10000},
             *({"event": "stream_bind", "conn_uid": i, "transfer_id": f"r{i}"} for i in (11, 22, 33)),
         ]
+        if scheduler == "quota":
+            records.append({"event": "summary", "conn_uid": 11, "scheduler_variant": scheduler,
+                            "quota_top_up_count": 2, "quota_top_up_bytes": 2200})
         payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records).encode()
 
         class Remote:
@@ -107,12 +116,18 @@ class ArrivalTools(unittest.TestCase):
                 local.write_bytes(payload)
 
         with tempfile.TemporaryDirectory() as directory:
-            bench.collect(Remote(), "/tmp/state", directory, expected_q1=5000)
+            option = "expected_quota" if scheduler == "quota" else "expected_q1"
+            bench.collect(Remote(), "/tmp/state", directory, **{option: 5000})
             manifest = json.loads((Path(directory) / "adaptive_arrival" / "manifest.json").read_text())
-            result = manifest["q1_config_checks"][0]
+            key = "quota_config_checks" if scheduler == "quota" else "q1_config_checks"
+            result = manifest[key][0]
             self.assertEqual(result["status"], "conflict")
             self.assertEqual({r["transfer_ids"][0]: r["status"] for r in result["connections"]},
                              {"r11": "verified", "r22": "conflict", "r33": "missing"})
+            if scheduler == "quota":
+                summaries = {r["conn_uid"]: r["summary"] for r in result["connections"]}
+                self.assertEqual(summaries["11"], {"quota_top_up_count": 2, "quota_top_up_bytes": 2200})
+                self.assertIsNone(summaries["33"])
 
     def test_p0_role_switch_with_new_and_legacy_labels(self):
         def sample(kind, time, primary, counts, **fields):

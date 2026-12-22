@@ -1,4 +1,4 @@
-"""Adaptive Q1 and V2 options and artifact collection for the GET benchmark."""
+"""Options and artifact collection for the Adaptive and QUOTA GET senders."""
 import hashlib
 import json
 import math
@@ -8,7 +8,9 @@ from pathlib import Path
 
 DEFAULT_MODE = "enforce"
 Q1_SCHEDULER = "adaptive-q1"
-ARRIVAL_SCHEDULERS = (Q1_SCHEDULER, "adaptive-q2")
+QUOTA_SCHEDULER = "quota"
+QUEUE_SCHEDULERS = (Q1_SCHEDULER, QUOTA_SCHEDULER)
+ARRIVAL_SCHEDULERS = (*QUEUE_SCHEDULERS, "adaptive-q2")
 DEFAULT_Q1_US = 10000
 
 DEFAULTS = dict(predict_horizon_us=20000, max_defer_episode_us=5000,
@@ -21,6 +23,8 @@ DEFAULTS = dict(predict_horizon_us=20000, max_defer_episode_us=5000,
 def add_arguments(parser):
     parser.add_argument("--adaptive-q1-us", type=int, default=None,
                         help="Queue horizon in microseconds for adaptive-q1 (default: 10000)")
+    parser.add_argument("--quota-us", type=int, default=None,
+                        help="Queue horizon in microseconds for quota (default: 10000)")
     parser.add_argument("--adaptive-arrival-mode", choices=("off", "shadow", "enforce"), default=DEFAULT_MODE,
                         help="adaptive-q2 GET sender mode (default: enforce); off/shadow remain available")
     parser.add_argument("--adaptive-arrival-option", action="append", default=[], metavar="KEY=VALUE",
@@ -28,9 +32,11 @@ def add_arguments(parser):
 
 
 def configuration(args):
-    horizon = getattr(args, "adaptive_q1_us", None)
-    if horizon is not None and not 0 < horizon <= 0xFFFFFFFF:
-        raise ValueError("adaptive-q1 horizon must be between 1 and 4294967295 us")
+    q1_us = getattr(args, "adaptive_q1_us", None)
+    quota_us = getattr(args, "quota_us", None)
+    for scheduler, horizon in ((Q1_SCHEDULER, q1_us), (QUOTA_SCHEDULER, quota_us)):
+        if horizon is not None and not 0 < horizon <= 0xFFFFFFFF:
+            raise ValueError(f"{scheduler} horizon must be between 1 and 4294967295 us")
     result = dict(DEFAULTS)
     for item in getattr(args, "adaptive_arrival_option", []):
         key, sep, value = item.partition("=")
@@ -52,7 +58,8 @@ def configuration(args):
         raise ValueError("Invalid adaptive arrival v1 limits")
     return dict(result, mode=getattr(args, "adaptive_arrival_mode", DEFAULT_MODE),
                 model_version="arrival_proxy_v1", schema_version=1,
-                q1_queue_us=DEFAULT_Q1_US if horizon is None else horizon)
+                q1_queue_us=DEFAULT_Q1_US if q1_us is None else q1_us,
+                quota_queue_us=DEFAULT_Q1_US if quota_us is None else quota_us)
 
 
 def resolved_scheduler(scheduler):
@@ -61,6 +68,8 @@ def resolved_scheduler(scheduler):
 
 def server_environment(args, scheduler):
     horizon = configuration(args)["q1_queue_us"] if scheduler == Q1_SCHEDULER else 0
+    if scheduler == QUOTA_SCHEDULER:
+        return f"XQC_QUOTA_US={configuration(args)['quota_queue_us']} XQC_ADAPTIVE_Q1_US=0 "
     return f"XQC_ADAPTIVE_Q1_US={horizon} "
 
 
@@ -78,12 +87,13 @@ def server_arguments(args, scheduler, state_dir):
     config = configuration(args)
     argv = ["--adaptive-arrival-mode", server_mode(args, scheduler), "--adaptive-arrival-output-prefix",
             posixpath.join(directory(state_dir), "events")]
-    for key in DEFAULTS:
-        argv += ["--adaptive-arrival-" + key.replace("_", "-"), str(config[key])]
+    if scheduler != QUOTA_SCHEDULER:
+        for key in DEFAULTS:
+            argv += ["--adaptive-arrival-" + key.replace("_", "-"), str(config[key])]
     return " ".join(shlex.quote(s) for s in argv) + " "
 
 
-def collect(remote, state_dir, log_root, *, expected_q1=None):
+def collect(remote, state_dir, log_root, *, expected_q1=None, expected_quota=None):
     """Called only after confirmed server stop, independently of P0 being enabled."""
     remote_dir = directory(state_dir)
     q = shlex.quote
@@ -93,12 +103,16 @@ def collect(remote, state_dir, log_root, *, expected_q1=None):
         raise OSError("Cannot enumerate adaptive arrival artifacts; remote files retained")
     local_dir = Path(log_root) / "adaptive_arrival"
     sources = listing.output.splitlines()
-    if not sources and expected_q1 is None:
+    is_quota = expected_quota is not None
+    expected_us = expected_quota if is_quota else expected_q1
+    expected_variant = QUOTA_SCHEDULER if is_quota else Q1_SCHEDULER
+    queue_field = "quota_queue_us" if is_quota else "q1_queue_us"
+    if not sources and expected_us is None:
         return
     local_dir.mkdir(parents=True, exist_ok=True)
     manifest_file = local_dir / "manifest.json"
     manifest = json.loads(manifest_file.read_text(encoding="utf-8")) if manifest_file.exists() else {"files": {}}
-    q1_connections = {}
+    connections = {}
     malformed_configs = 0
     for source in sources:
         if posixpath.dirname(source) != remote_dir:
@@ -109,23 +123,26 @@ def collect(remote, state_dir, log_root, *, expected_q1=None):
         check = remote.run("sha256sum -- " + q(source), timeout_s=15)
         if check.exit_code or check.timed_out or check.truncated or not check.output.split() or check.output.split()[0] != digest:
             raise OSError("Arrival SHA256 mismatch; remote retained: " + source)
-        if expected_q1 is not None and ".transport." in destination.name:
+        if expected_us is not None and ".transport." in destination.name:
             with destination.open(encoding="utf-8") as stream:
                 for line in stream:
                     config = '"event":"config"' in line
-                    if not config and '"event":"stream_bind"' not in line:
+                    summary = is_quota and '"event":"summary"' in line
+                    if not config and not summary and '"event":"stream_bind"' not in line:
                         continue
                     try:
                         record = json.loads(line)
                     except ValueError:
                         malformed_configs += config
                         continue
-                    entry = q1_connections.setdefault(str(record.get("conn_uid")), {
+                    entry = connections.setdefault(str(record.get("conn_uid")), {
                         "transfer_ids": set(), "observed": set(),
                     })
                     if config:
                         entry["observed"].add((record.get("scheduler_variant"), record.get("mode"),
-                                               record.get("q1_queue_us")))
+                                               record.get(queue_field)))
+                    elif summary:
+                        entry["summary"] = {key: value for key, value in record.items() if key.startswith("quota_")}
                     elif record.get("transfer_id"):
                         entry["transfer_ids"].add(record["transfer_id"])
         manifest["files"][source] = dict(local_path=destination.name, sha256=digest,
@@ -134,18 +151,22 @@ def collect(remote, state_dir, log_root, *, expected_q1=None):
         removed = remote.run("rm -- " + q(source), timeout_s=15)
         if removed.exit_code or removed.timed_out:
             raise OSError("Could not retire archived arrival artifact: " + source)
-    if expected_q1 is not None:
-        expected = {(Q1_SCHEDULER, "off", expected_q1)}
+    if expected_us is not None:
+        expected = {(expected_variant, "off", expected_us)}
         checks = []
-        for uid, entry in q1_connections.items():
+        for uid, entry in connections.items():
             observed = entry["observed"]
             status = "verified" if observed == expected else "conflict" if observed else "missing"
-            checks.append({"conn_uid": uid, "transfer_ids": sorted(entry["transfer_ids"]), "status": status})
+            check = {"conn_uid": uid, "transfer_ids": sorted(entry["transfer_ids"]), "status": status}
+            if is_quota:
+                check["summary"] = entry.get("summary")
+            checks.append(check)
         statuses = {entry["status"] for entry in checks}
         status = ("conflict" if malformed_configs or "conflict" in statuses
                   else "verified" if statuses == {"verified"} else "missing")
-        manifest.setdefault("q1_config_checks", []).append({
-            "expected_queue_us": expected_q1, "status": status, "connections": checks,
+        check_key = "quota_config_checks" if is_quota else "q1_config_checks"
+        manifest.setdefault(check_key, []).append({
+            "expected_queue_us": expected_us, "status": status, "connections": checks,
             "files": [posixpath.basename(p) for p in sources],
         })
         manifest_file.write_text(json.dumps(manifest, indent=2), encoding="utf-8")

@@ -12,6 +12,7 @@ static uint64_t clock_fn(void);
 #include <string.h>
 #include "src/transport/scheduler/xqc_scheduler_adaptive_v2.c"
 #include "src/transport/scheduler/xqc_scheduler_adaptive.c"
+#include "src/transport/scheduler/xqc_scheduler_quota.c"
 ssize_t xqc_send(xqc_connection_t *,xqc_path_ctx_t *,unsigned char *,unsigned int);
 ssize_t xqc_send_burst(xqc_connection_t *, xqc_path_ctx_t *, struct iovec *, int);
 xqc_int_t xqc_check_acked_or_dropped_pkt(xqc_connection_t *, xqc_packet_out_t *, xqc_send_type_t);
@@ -78,9 +79,10 @@ void xqc_observer_scheduler_snapshot(xqc_connection_t *c,const char *kind,const 
     (void)reason;
     if (!c->observer) return;
     char json[4096],path[2][6144];
-    assert(xqc_adaptive_observer_json(c,json,sizeof(json)));
+    assert(xqc_quota_observer_json(c,json,sizeof(json)) || xqc_adaptive_observer_json(c,json,sizeof(json)));
     for(unsigned i=0;i<2;i++)if(paths[i].path_send_ctl)
-        assert(xqc_adaptive_observer_path_json(c,paths[i].path_id,path[i],sizeof(path[i])));
+        assert(xqc_quota_observer_path_json(c,paths[i].path_id,path[i],sizeof(path[i]))
+            || xqc_adaptive_observer_path_json(c,paths[i].path_id,path[i],sizeof(path[i])));
     const char *logpath=getenv("XQC_WARMUP_TEST_LOG");
     if(logpath) {
         FILE *file=fopen(logpath,"ab");assert(file);
@@ -221,6 +223,113 @@ static void packet(xqc_packet_out_t *p,unsigned stream)
 static int decide(xqc_packet_out_t *p)
 {xqc_arrival_clear_hint(&conn);return xqc_arrival_fallback(&conn,p,&paths[0],&paths[1],2,0,clock_now);}
 static void pass(void){xqc_conn_schedule_packets(&conn,&queue.sndq_send_packets,1,XQC_SEND_TYPE_NORMAL);}
+
+static unsigned queue_allow(int use_quota, xqc_path_ctx_t *path)
+{
+    return use_quota ? xqc_quota_allow(&conn, path, 1000) : xqc_adaptive_q1_allow(&conn, path, 1000);
+}
+
+static void queue_socket_result(int use_quota, xqc_path_ctx_t *path, int64_t result, uint64_t wanted)
+{
+    if (use_quota) {
+        xqc_quota_socket_result(&conn, path, result, wanted);
+    } else {
+        xqc_arrival_socket_result(&conn, path, NULL, result, wanted, clock_now, 0);
+    }
+}
+
+static void test_queue_scheduler(int use_quota)
+{
+    xqc_packet_out_t p, second;
+    xqc_quota_scheduler_t quota;
+    setup(XQC_ARRIVAL_OFF, use_quota);
+    if (use_quota) {
+        cb = xqc_quota_scheduler_cb;
+        conn.scheduler = &quota;
+        conn.conn_settings.scheduler_params.adaptive_warmup_us = 900000;
+        cb.xqc_scheduler_init(&quota, NULL, &conn.conn_settings.scheduler_params);
+        assert(!conn.arrival && quota.warmup_config_us == 900000 && quota.queue_us == 10000);
+        quota.phase = XQC_QUOTA_PHASE_BULK;
+        quota.primary_valid = 1;
+        quota.primary_path_id = paths[0].path_id;
+        quota.adjust_start_us = clock_now;
+        assert(xqc_quota_attach_sink(&engine, &conn.scid_set.user_scid, log_sink, NULL) == 0);
+        assert(xqc_quota_register_get(&engine, &conn.scid_set.user_scid, 0, "quota", 0, 0, 1000) == 0);
+        packet(&second, 0);
+        second.po_stream_frames[0].ps_arrival_body = 0;
+        streams[0].arrival_writing_body = 1;
+        streams[0].stream_send_offset = 10;
+        xqc_quota_frame_written(&streams[0], &second, 940);
+        assert(!xqc_quota_body_packet(&conn, &second));
+        streams[0].stream_send_offset = 0;
+        xqc_quota_frame_written(&streams[0], &second, 950);
+        assert(xqc_quota_body_packet(&conn, &second));
+        second.po_frame_types |= XQC_FRAME_BIT_ACK;
+        assert(!xqc_quota_body_packet(&conn, &second));
+    } else {
+        conn.arrival->q1_us = 10000;
+        config_event(conn.arrival);
+        assert(xqc_arrival_set_mode(&engine,&conn.scid_set.user_scid,XQC_ARRIVAL_ENFORCE) == -1);
+        assert(!xqc_arrival_register_get(&engine,&conn.scid_set.user_scid,0,"q1",0,0,1000));
+    }
+    packet(&p,0);
+    test_window = 50000;
+    ctls[0].ctl_bytes_in_flight = 0;
+    ctls[0].ctl_pacing.pacing_on = ctls[1].ctl_pacing.pacing_on = 1;
+    ctls[1].ctl_pacing.bytes_budget = 12000;
+    paths[0].path_schedule_bytes = 9000;
+    assert(queue_allow(use_quota, &paths[0]) == XQC_Q1_ALLOW);
+    paths[0].path_schedule_bytes++;
+    assert(queue_allow(use_quota, &paths[0]) == 0);
+    paths[1].path_schedule_bytes = 12000;
+    xqc_bool_t blocked = 0;
+    assert(cb.xqc_scheduler_get_path(conn.scheduler,&conn,&p,1,0,&blocked) == &paths[1]);
+    paths[1].path_schedule_bytes = 13000;
+    xqc_list_add_tail(&p.po_list,&queue.sndq_send_packets);
+    pass();
+    assert((use_quota ? quota.paused : conn.arrival->q1_paused) && !xqc_arrival_is_defer(&conn,&p));
+    assert(queue.sndq_send_packets.next == &p.po_list && xqc_conn_next_wakeup_time(&conn) == 0);
+
+    paths[0].path_schedule_bytes = 8000;
+    queue_socket_result(use_quota, &paths[0], -XQC_EAGAIN, 1000);
+    assert(xqc_conn_next_wakeup_time(&conn) == 0);
+    queue_socket_result(use_quota, &paths[0], 1000, 1000);
+    ctls[0].path_timer_manager.timer[XQC_TIMER_PACING].timer_is_set = 1;
+    ctls[0].path_timer_manager.timer[XQC_TIMER_PACING].expire_time = clock_now+500;
+    assert(xqc_conn_next_wakeup_time(&conn) == clock_now+500);
+    ctls[0].path_timer_manager.timer[XQC_TIMER_PACING].timer_is_set = 0;
+    assert(xqc_conn_next_wakeup_time(&conn) == clock_now+1000);
+    clock_now += 1000;
+    pass();
+    assert(!(use_quota ? quota.paused : conn.arrival->q1_paused) && (use_quota ? quota.paused_us : conn.arrival->q1_pause_us) == 1000);
+    assert(p.po_path_id == paths[0].path_id && xqc_conn_next_wakeup_time(&conn) == 0);
+
+    packet(&second,0);
+    ctls[0].ctl_bytes_in_flight = test_window;
+    paths[1].path_schedule_bytes = 22000;
+    xqc_list_add_tail(&second.po_list,&queue.sndq_send_packets);
+    pass();
+    assert((use_quota ? quota.paused : conn.arrival->q1_paused) && !(use_quota ? quota.top_up_only : conn.arrival->q1_top_up));
+    paths[1].path_schedule_bytes = 21000;
+    queue_socket_result(use_quota, &paths[1], 1, 1);
+    assert(xqc_conn_next_wakeup_time(&conn) == clock_now+1000);
+    xqc_arrival_path_reset(&conn,paths[1].path_id);
+    xqc_quota_path_reset(&conn,paths[1].path_id);
+    assert(xqc_conn_next_wakeup_time(&conn) == 0);
+
+    if (use_quota) {
+        assert(quota.top_up_count == 1 && quota.top_up_bytes == 1000);
+        assert(quota.pause_count == 2 && quota.wakeup_count == 2);
+        xqc_quota_conn_close(&conn);
+        puts("PASS QUOTA: matches Q1 queue boundary, top-up, blocked socket, pacing and path reset");
+    } else {
+        assert(conn.arrival->q1_top_up_count == 1 && conn.arrival->q1_top_up_bytes == 1000);
+        assert(conn.arrival->q1_pauses == 2 && conn.arrival->q1_wakeups == 2);
+        puts("PASS Q1: queue boundary, secondary top-up, blocked socket, pacing and path reset");
+    }
+    teardown();
+}
+
 int main(void)
 {
     xqc_packet_out_t p;setup(XQC_ARRIVAL_ENFORCE,0);packet(&p,0);
@@ -414,6 +523,8 @@ int main(void)
     assert(!parse_scheduler("adaptive",&parsed) && parsed==NETINS_UDP_SCHEDULER_ADAPTIVE);
     assert(!parse_scheduler("adaptive-q2",&parsed) && parsed==NETINS_UDP_SCHEDULER_ADAPTIVE_Q2);
     assert(!strcmp(netins_udp_scheduler_name(parsed),"adaptive-q2"));
+    assert(!parse_scheduler("quota",&parsed) && parsed==NETINS_UDP_SCHEDULER_QUOTA);
+    assert(!strcmp(netins_udp_scheduler_name(parsed),"quota"));
     assert(parse_scheduler("adaptive_v2",&parsed)<0);
     puts("PASS T29: public CLI parsing and API name resolution retain the hyphenated name");
     setup(XQC_ARRIVAL_ENFORCE,0);packet(&p,0);xqc_list_add_tail(&p.po_list,&queue.sndq_send_packets);pass();
@@ -448,55 +559,8 @@ int main(void)
     setup(XQC_ARRIVAL_ENFORCE,0);packet(&p,0);cc.xqc_cong_ctl_init_bbr=test_other_cc;
     assert(!decide(&p) && conn.arrival->invalid[AR_CC_UNSUPPORTED]==2);
     puts("PASS T07: a BBR-like callback does not silently enable an unsupported CC model");teardown();
-    setup(XQC_ARRIVAL_OFF,0);
-    conn.arrival->q1_us = 10000;
-    config_event(conn.arrival);
-    assert(xqc_arrival_set_mode(&engine,&conn.scid_set.user_scid,XQC_ARRIVAL_ENFORCE) == -1);
-    assert(!xqc_arrival_register_get(&engine,&conn.scid_set.user_scid,0,"q1",0,0,1000));
-    packet(&p,0);
-    test_window = 50000;
-    ctls[0].ctl_bytes_in_flight = 0;
-    ctls[0].ctl_pacing.pacing_on = ctls[1].ctl_pacing.pacing_on = 1;
-    ctls[1].ctl_pacing.bytes_budget = 12000;
-    paths[0].path_schedule_bytes = 9000;
-    assert(xqc_adaptive_q1_allow(&conn,&paths[0],1000) == XQC_Q1_ALLOW);
-    paths[0].path_schedule_bytes++;
-    assert(xqc_adaptive_q1_allow(&conn,&paths[0],1000) == 0);
-    paths[1].path_schedule_bytes = 12000;
-    assert(cb.xqc_scheduler_get_path(&adaptive,&conn,&p,1,0,&blocked) == &paths[1]);
-    paths[1].path_schedule_bytes = 13000;
-    xqc_list_add_tail(&p.po_list,&queue.sndq_send_packets);
-    pass();
-    assert(conn.arrival->q1_paused && !xqc_arrival_is_defer(&conn,&p));
-    assert(queue.sndq_send_packets.next == &p.po_list && xqc_conn_next_wakeup_time(&conn) == 0);
-
-    paths[0].path_schedule_bytes = 8000;
-    xqc_arrival_socket_result(&conn,&paths[0],&p,-XQC_EAGAIN,1000,clock_now,0);
-    assert(xqc_conn_next_wakeup_time(&conn) == 0);
-    xqc_arrival_socket_result(&conn,&paths[0],&p,1000,1000,clock_now,0);
-    ctls[0].path_timer_manager.timer[XQC_TIMER_PACING].timer_is_set = 1;
-    ctls[0].path_timer_manager.timer[XQC_TIMER_PACING].expire_time = clock_now+500;
-    assert(xqc_conn_next_wakeup_time(&conn) == clock_now+500);
-    ctls[0].path_timer_manager.timer[XQC_TIMER_PACING].timer_is_set = 0;
-    assert(xqc_conn_next_wakeup_time(&conn) == clock_now+1000);
-    clock_now += 1000;
-    pass();
-    assert(!conn.arrival->q1_paused && conn.arrival->q1_pause_us == 1000);
-    assert(p.po_path_id == paths[0].path_id && xqc_conn_next_wakeup_time(&conn) == 0);
-
-    packet(&second,0);
-    ctls[0].ctl_bytes_in_flight = test_window;
-    paths[1].path_schedule_bytes = 22000;
-    xqc_list_add_tail(&second.po_list,&queue.sndq_send_packets);
-    pass();
-    assert(conn.arrival->q1_paused && !conn.arrival->q1_top_up);
-    paths[1].path_schedule_bytes = 21000;
-    xqc_arrival_socket_result(&conn,&paths[1],NULL,1,1,clock_now,1);
-    assert(xqc_conn_next_wakeup_time(&conn) == clock_now+1000);
-    xqc_arrival_path_reset(&conn,paths[1].path_id);
-    assert(xqc_conn_next_wakeup_time(&conn) == 0);
-    puts("PASS Q1: queue boundary, secondary top-up, blocked socket, pacing and path reset");
-    teardown();
+    test_queue_scheduler(0);
+    test_queue_scheduler(1);
     setup(XQC_ARRIVAL_ENFORCE,0);test_window=1000000;
     many=calloc(700,sizeof(*many));assert(many);
     for(unsigned i=0;i<700;i++){packet(&many[i],0);many[i].po_stream_frames[0].ps_offset=950*i;xqc_list_add_tail(&many[i].po_list,&queue.sndq_send_packets);}

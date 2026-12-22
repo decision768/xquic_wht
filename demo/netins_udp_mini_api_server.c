@@ -1,3 +1,4 @@
+#include "src/transport/scheduler/xqc_scheduler_quota.h"
 #include <xquic/xqc_observer_clock.h>
 #include <xquic/netins_udp.h>
 #include "netins_udp_cli.h"
@@ -46,8 +47,8 @@ usage(const char *program)
         "  --serve-timeout-ms MS   Per-connection timeout; 0 is infinite\n"
         "  --max-connections N     Connections to serve (default 1)\n"
         "  --version               Print experiment version and exit\n"
-        "  --scheduler NAME        Sender scheduler, including original_minrtt, peekaboo, blest and ecf (default adaptive)\n"
-        "  --adaptive-warmup-seconds SEC  Fixed adaptive/adaptive-q2 warmup, e.g. 0.1 or 1; default legacy 0.5--0.8 s\n"
+        "  --scheduler NAME        Sender scheduler, including quota, original_minrtt, peekaboo, blest and ecf (default adaptive)\n"
+        "  --adaptive-warmup-seconds SEC  Fixed adaptive/adaptive-q2/quota warmup, e.g. 0.1 or 1; default legacy 0.5--0.8 s\n"
         "  --adaptive-arrival-mode off|shadow|enforce  (default off)\n"
         "  --adaptive-arrival-KEY VALUE  Configure any arrival v1 field (use underscores)\n"
         "  --log-level N           0=debug, 1=info, 2=warn, 3=error (default 0)\n"
@@ -93,6 +94,7 @@ parse_scheduler(const char *name, int *out)
         {"fastonly", NETINS_UDP_SCHEDULER_FASTONLY},
         {"adaptive", NETINS_UDP_SCHEDULER_ADAPTIVE},
         {"adaptive-q2", NETINS_UDP_SCHEDULER_ADAPTIVE_Q2},
+        {"quota", NETINS_UDP_SCHEDULER_QUOTA},
         {"peekaboo", NETINS_UDP_SCHEDULER_PEEKABOO},
         {"blest", NETINS_UDP_SCHEDULER_BLEST},
         {"ecf", NETINS_UDP_SCHEDULER_ECF},
@@ -241,9 +243,14 @@ parse_args(int argc, char **argv, server_options_t *options)
     int has_private_key = options->private_key_file != NULL;
     if (options->adaptive_warmup_us
         && options->scheduler != NETINS_UDP_SCHEDULER_ADAPTIVE
-        && options->scheduler != NETINS_UDP_SCHEDULER_ADAPTIVE_Q2)
+        && options->scheduler != NETINS_UDP_SCHEDULER_ADAPTIVE_Q2
+        && options->scheduler != NETINS_UDP_SCHEDULER_QUOTA)
     {
-        fprintf(stderr, "--adaptive-warmup-seconds requires --scheduler adaptive or adaptive-q2\n");
+        fprintf(stderr, "--adaptive-warmup-seconds requires --scheduler adaptive, adaptive-q2 or quota\n");
+        return -1;
+    }
+    if (options->scheduler == NETINS_UDP_SCHEDULER_QUOTA && !xqc_quota_configured_us()) {
+        fprintf(stderr, "XQC_QUOTA_US must be between 1 and 4294967295\n");
         return -1;
     }
     return xqc_arrival_config_validate(&options->arrival) == 0
@@ -421,6 +428,9 @@ main(int argc, char **argv)
         options.adaptive_warmup_us ? "fixed_duration" : "legacy_thresholds",
         options.adaptive_warmup_us);
     printf("source_build_id=%s\n", xqc_arrival_source_build_id());
+    if (options.scheduler == NETINS_UDP_SCHEDULER_QUOTA) {
+        printf("quota queue_us=%" PRIu32 "\n", xqc_quota_configured_us());
+    }
     printf("adaptive_arrival scheduler=%s mode=%s model=%s\n", options.scheduler_name,
         xqc_arrival_mode_name(options.arrival.mode), XQC_ARRIVAL_MODEL);
     const xqc_arrival_config_t *arrival = &options.arrival;

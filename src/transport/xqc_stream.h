@@ -134,6 +134,7 @@ struct xqc_stream_s {
     xqc_observer_stream_t  *observer;
     struct xqc_arrival_stream_s *arrival;
     unsigned char arrival_writing_body;
+    unsigned char quota_get_body;
     unsigned                stream_unacked_pkt;
     int64_t                 stream_refcnt;
     xqc_send_stream_state_t stream_state_send;

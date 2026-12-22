@@ -1,4 +1,5 @@
 #include "src/transport/scheduler/xqc_scheduler_adaptive_v2.h"
+#include "src/transport/scheduler/xqc_scheduler_quota.h"
 /**
  * @copyright Copyright (c) 2022, Alibaba Group Holding Limited
  */
@@ -1487,6 +1488,7 @@ xqc_conn_destroy(xqc_connection_t *xc)
     }
 
     xqc_arrival_conn_close(xc);
+    xqc_quota_conn_close(xc);
 
     uint8_t         fec_flag;
     xqc_conn_stats_t conn_stats;
@@ -2022,6 +2024,7 @@ xqc_conn_schedule_packets(xqc_connection_t *conn,  xqc_list_head_t *head,
     int arrival_normal = send_type == XQC_SEND_TYPE_NORMAL;
     if (arrival_normal) {
         xqc_adaptive_q1_scan(conn, head, now);
+        xqc_quota_scan(conn, head, now);
     }
     pos = arrival_normal ? xqc_arrival_scan_start(conn, head, now) : head->next;
     for (; pos != head; pos = arrival_normal ? xqc_arrival_scan_next(conn, head, pos, next) : next) {
@@ -2083,6 +2086,7 @@ xqc_conn_schedule_packets(xqc_connection_t *conn,  xqc_list_head_t *head,
 
         xqc_path_send_buffer_append(path, packet_out, &path->path_schedule_buf[send_type]);
         xqc_arrival_queued(conn, packet_out, path, now);
+        xqc_quota_packet_done(conn, packet_out, now);
     }
     if (arrival_normal && pos == head) { xqc_arrival_scan_cut(conn, head, head, 0, now); }
     if (conn->conn_settings.fec_params.fec_encoder_scheme == XQC_PACKET_MASK_CODE
@@ -2306,6 +2310,7 @@ xqc_path_send_burst_packets(xqc_connection_t *conn, xqc_path_ctx_t *path,
     ret = xqc_send_burst(conn, path, iov_array, burst_cnt);
     xqc_usec_t socket_return_us = trace_batch && ret > 0 ? xqc_monotonic_timestamp() : 0;
     xqc_arrival_socket_result(conn, path, NULL, ret, burst_cnt, now, 1);
+    xqc_quota_socket_result(conn, path, ret, burst_cnt);
     if (ret < 0) {
         return ret;
 
@@ -2634,6 +2639,7 @@ xqc_send_packet_with_pn(xqc_connection_t *conn, xqc_path_ctx_t *path, xqc_packet
     xqc_usec_t socket_return_us = packet_out->po_arrival_trace && sent == conn->enc_pkt_len
         ? xqc_monotonic_timestamp() : 0;
     xqc_arrival_socket_result(conn, path, packet_out, sent, conn->enc_pkt_len, now, 0);
+    xqc_quota_socket_result(conn, path, sent, conn->enc_pkt_len);
     if (sent != conn->enc_pkt_len) {
         xqc_log(conn->log, XQC_LOG_ERROR,
                 "|write_socket error|conn:%p|path:%ui|pkt_num:%ui|size:%ud|sent:%z|pkt_type:%s|frame:%s|now:%ui|",
@@ -4353,6 +4359,7 @@ xqc_conn_next_wakeup_time(xqc_connection_t *conn)
     }
 
     min_time = xqc_adaptive_q1_wakeup(conn, min_time);
+    min_time = xqc_quota_wakeup(conn, min_time);
     wakeup_time = min_time == XQC_MAX_UINT64_VALUE ? 0 : min_time;
 
     xqc_log(conn->log, XQC_LOG_DEBUG, "|wakeup_time:%ui|", wakeup_time);
