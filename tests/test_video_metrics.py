@@ -74,6 +74,24 @@ finish,{base+1000000},11000000,1,0,500,0,40000,81""")
         self.assertEqual(m["resources"]["client"]["cpu_pct"], 4)
         self.assertEqual(m["reorder"]["mean_blocked_wait_us"], 115)
 
+    def test_decode_and_drop_accounting(self):
+        info = self.client / "client_result.json"
+        write(info, json.dumps(dict(metrics.read_json(info), expired=1)))
+        tx = self.client / "frame_send.csv"
+        write(tx, tx.read_text().replace("accepted_us,status", "accepted_us,status,drop_reason")
+              .replace("dropped", "dropped,expired"))
+        results = self.server / "result.json"
+        write(results, json.dumps(dict(metrics.read_json(results), decodable_frames=2,
+              dependency_lost=0, missing_keyframes=0, keyframe_recoveries=0)))
+        play = self.server / "frame_play.csv"
+        write(play, play.read_text().replace(",status", ",status,decodable")
+              .replace(",played", ",played,1").replace(",missing", ",missing,0"))
+        m, _ = self.analyze()
+        self.assertIsNone(m["playback"]["mean_keyframe_recovery_us"])
+        write(play, play.read_text().replace(",played,1", ",played,0"))
+        with self.assertRaisesRegex(ValueError, "decode mismatch"):
+            self.analyze()
+
     def test_bad_clock(self):
         for name, before, after in [
                 ("endpoint.csv", ",1,0,500,", ",0,5,500,"),

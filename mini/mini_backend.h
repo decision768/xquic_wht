@@ -121,6 +121,8 @@ typedef struct mini_backend_config_s {
     int stream_mode;
     xqc_arrival_config_t arrival_config;
     uint64_t adaptive_warmup_us;
+    uint32_t damps_deadline_ms;
+    netins_udp_cadamps_config_t cadamps;
     xqc_ca_config_t ca_config;
 } mini_backend_config_t;
 
@@ -178,6 +180,8 @@ typedef struct mini_backend_stream_snapshot_s {
     int last_error;
     uint64_t app_error_code;
     uint64_t reorder_wait_count, reorder_wait_sum_us, reorder_wait_max_us;
+    uint64_t delivered_offset;
+    int reorder_clock_failed, delivery_valid;
 } mini_backend_stream_snapshot_t;
 
 void mini_backend_config_init(mini_backend_config_t *config);

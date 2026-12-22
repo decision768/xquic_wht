@@ -8,3 +8,7 @@ __pycache__/
 *.py[cod]
 /tests/log/
 /.venv-experiment/
+
+# Locally generated reports and video benchmark assets
+/output/pdf/
+/output/video/

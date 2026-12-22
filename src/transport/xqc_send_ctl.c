@@ -1,3 +1,4 @@
+#include "src/transport/scheduler/xqc_scheduler_damps.h"
 #include "src/transport/scheduler/xqc_scheduler_adaptive_v2.h"
 #include "src/transport/scheduler/xqc_scheduler_ca_adaptive.h"
 /**
@@ -1161,6 +1162,8 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
     xqc_pkt_num_space_t pns = ack_info->pns;
 
     uint64_t arrival_ack_freed = 0;
+    xqc_damps_ack_t damps_ack = {0};
+    int damps_feedback = 0;
     /* 标记ack info里是否有这条路径发出的包 */
     unsigned char has_acked = 0, update_largest_ack = 0, ignore_rtt = 0;
     unsigned char has_ack_eliciting = 0, spurious_loss_detected = 0;
@@ -1291,6 +1294,27 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
                 xqc_datagram_notify_ack(conn, packet_out);
             }
 
+            /* Only a same-path ACK provides a usable reverse-delay estimate.
+             * Attribute newly acknowledged originals to the arm used at send. */
+            if (packet_out->po_damps_arm && ack_on_same_path
+                && packet_out->po_damps_arm <= DAMPS_ARMS
+                && send_ctl->ctl_minrtt < XQC_MAX_UINT32_VALUE
+                && ack_recv_time >= packet_out->po_sent_time)
+            {
+                uint64_t elapsed = ack_recv_time - packet_out->po_sent_time;
+                uint64_t delay = xqc_min(ack_info->ack_delay,
+                    (uint64_t) conn->remote_settings.max_ack_delay * 1000);
+                uint64_t reverse = send_ctl->ctl_minrtt / 2;
+                if (elapsed >= send_ctl->ctl_minrtt + delay) {
+                    reverse += delay;
+                }
+                uint64_t arrival = ack_recv_time - xqc_min(elapsed, reverse);
+                damps_sample_t *sample = &damps_ack.arm[packet_out->po_damps_arm - 1];
+                ++sample->total;
+                sample->met += arrival <= packet_out->po_damps_deadline;
+                damps_feedback = 1;
+            }
+
             uint64_t arrival_before_I = send_ctl->ctl_bytes_in_flight;
             xqc_send_ctl_on_packet_acked(send_ctl, packet_out, ack_recv_time, 1);
             if (arrival_before_I >= send_ctl->ctl_bytes_in_flight) {
@@ -1320,6 +1344,10 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
             xqc_send_ctl_diag_maybe_tick(send_ctl, ack_recv_time);
         }
         return XQC_OK;
+    }
+
+    if (damps_feedback) {
+        xqc_damps_on_ack(conn->scheduler, send_ctl->ctl_path->path_id, &damps_ack);
     }
 
     if (update_largest_ack && has_ack_eliciting && ack_on_same_path) {

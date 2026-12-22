@@ -3,6 +3,7 @@
 #include "../demo/netins_udp_telemetry_json.h"
 #include "src/transport/scheduler/xqc_scheduler_blest.h"
 #include "src/transport/scheduler/xqc_scheduler_ecf.h"
+#include "src/transport/scheduler/xqc_scheduler_damps.h"
 #include "src/transport/scheduler/xqc_scheduler_peekaboo.h"
 #include <stdint.h>
 #include <strings.h>
@@ -125,6 +126,7 @@ xqc_mini_svr_load_config_file(xqc_mini_svr_args_t *args, const char *path)
                 || strcmp(value, "fastonly") == 0
                 || strcmp(value, "ca_adaptive") == 0
                 || strcmp(value, "adaptive-v2") == 0
+                || strcmp(value, "damps") == 0
                 || strcmp(value, "adaptive") == 0) {
                 memset(args->quic_cfg.mp_sched, 0, sizeof(args->quic_cfg.mp_sched));
                 strncpy(args->quic_cfg.mp_sched, value, sizeof(args->quic_cfg.mp_sched) - 1);
@@ -269,6 +271,7 @@ xqc_mini_svr_init_args(xqc_mini_svr_args_t *args)
     args->quic_cfg.mp_diag = 1;
     args->quic_cfg.mp_diag_interval_ms = 250;
     args->quic_cfg.adaptive_warmup_us = 0;
+    args->quic_cfg.damps_deadline_ms = 0;
     args->quic_cfg.ca_config = (xqc_ca_config_t)XQC_CA_DEFAULT_CONFIG;
     strncpy(args->quic_cfg.ciphers, XQC_TLS_CIPHERS, CIPHER_SUIT_LEN - 1);
     strncpy(args->quic_cfg.groups, XQC_TLS_GROUPS, TLS_GROUPS_LEN - 1);
@@ -570,6 +573,7 @@ xqc_mini_svr_resolve_sched_name(xqc_mini_svr_args_t *args)
         || strcmp(requested, "adaptive") == 0
         || strcmp(requested, "peekaboo") == 0
         || strcmp(requested, "blest") == 0
+        || strcmp(requested, "damps") == 0
         || strcmp(requested, "ecf") == 0) {
         return requested;
     }
@@ -633,6 +637,8 @@ xqc_mini_svr_get_sched_cb(xqc_mini_svr_args_t *args)
         sched = xqc_blest_scheduler_cb;
     } else if (strcmp(resolved, "ecf") == 0) {
         sched = xqc_ecf_scheduler_cb;
+    } else if (strcmp(resolved, "damps") == 0) {
+        sched = xqc_damps_scheduler_cb;
     }
     return sched;
 }
@@ -676,6 +682,7 @@ xqc_mini_svr_init_conn_settings(xqc_engine_t *engine, xqc_mini_svr_args_t *args)
             .mp_diag_enabled = args->quic_cfg.mp_diag,
             .mp_diag_interval_ms = args->quic_cfg.mp_diag_interval_ms,
             .adaptive_warmup_us = args->quic_cfg.adaptive_warmup_us,
+            .damps_deadline_ms = args->quic_cfg.damps_deadline_ms,
         },
         .standby_path_probe_timeout = 1000,
         .adaptive_ack_frequency = 1,

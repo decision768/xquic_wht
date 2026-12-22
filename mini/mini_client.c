@@ -2,6 +2,7 @@
 #include "mini_stream_backend.h"
 #include "src/transport/scheduler/xqc_scheduler_blest.h"
 #include "src/transport/scheduler/xqc_scheduler_ecf.h"
+#include "src/transport/scheduler/xqc_scheduler_damps.h"
 #include "src/transport/scheduler/xqc_scheduler_peekaboo.h"
 #include <xquic/xqc_observer_clock.h>
 #include <inttypes.h>
@@ -866,6 +867,7 @@ xqc_mini_cli_init_args(xqc_mini_cli_args_t *args)
     args->quic_cfg.mp_diag = 1;
     args->quic_cfg.mp_diag_interval_ms = 250;
     args->quic_cfg.adaptive_warmup_us = 0;
+    args->quic_cfg.damps_deadline_ms = 0;
     args->quic_cfg.cc = CC_TYPE_BBR;
 
     /* init environmen args */
@@ -1033,6 +1035,10 @@ xqc_mini_cli_get_sched_cb(xqc_mini_cli_args_t *args)
         sched = xqc_blest_scheduler_cb;
     } else if (strcmp(args->quic_cfg.mp_sched, "ecf") == 0) {
         sched = xqc_ecf_scheduler_cb;
+    } else if (strcmp(args->quic_cfg.mp_sched, "damps") == 0) {
+        sched = xqc_damps_scheduler_cb;
+    } else if (strcmp(args->quic_cfg.mp_sched, "cadamps") == 0) {
+        sched = xqc_cadamps_scheduler_cb;
     }
     return sched;
 }
@@ -1080,6 +1086,7 @@ xqc_mini_cli_init_conn_settings(xqc_conn_settings_t *settings, xqc_mini_cli_args
     settings->scheduler_params.mp_diag_interval_ms =
         args->quic_cfg.mp_diag_interval_ms;
     settings->scheduler_params.adaptive_warmup_us = args->quic_cfg.adaptive_warmup_us;
+    settings->scheduler_params.damps_deadline_ms = args->quic_cfg.damps_deadline_ms;
     settings->reinj_ctl_callback = xqc_deadline_reinj_ctl_cb;
     settings->adaptive_ack_frequency = 1;
     // settings->ack_frequency = 1;      
@@ -2647,6 +2654,7 @@ xqc_mini_cli_load_config_file(xqc_mini_cli_args_t *args, const char *path)
                 || strcmp(value, "fastprobe20") == 0
                 || strcmp(value, "fastonly") == 0
                 || strcmp(value, "adaptive-v2") == 0
+                || strcmp(value, "damps") == 0
                 || strcmp(value, "adaptive") == 0) {
                 memset(args->quic_cfg.mp_sched, 0, sizeof(args->quic_cfg.mp_sched));
                 strncpy(args->quic_cfg.mp_sched, value, sizeof(args->quic_cfg.mp_sched) - 1);
@@ -3037,6 +3045,17 @@ xqc_mini_cli_init_user_path(xqc_mini_cli_user_conn_t *user_conn, xqc_mini_cli_us
         return ret;
     }
 
+    /* Slot zero is prepared before connect. Bind replacements by the actual
+     * interface slot, since the QUIC path identifier changes on recreation. */
+    xqc_mini_cli_args_t *args = user_conn->ctx->args;
+    if (user_conn->h3_conn && !strcmp(args->quic_cfg.mp_sched, "cadamps")) {
+        if (path_index < 0 || path_index >= 2
+            || xqc_cadamps_bind(xqc_h3_conn_get_xqc_conn(user_conn->h3_conn), path_index,
+                path_id, args->quic_cfg.cadamps_price, args->quic_cfg.cadamps_budget)) {
+            xqc_mini_cli_release_path_io(path, "cadamps_bind_failed");
+            return XQC_ERROR;
+        }
+    }
     path->get_local_addr = 0;
     path->path_id = path_id;
     path->is_active = 1;
@@ -3790,6 +3809,7 @@ xqc_mini_cli_parse_cmd_args(xqc_mini_cli_args_t *args, int argc, char *argv[])
                 && strcmp(optarg, "fastprobe20") != 0
                 && strcmp(optarg, "fastonly") != 0
                 && strcmp(optarg, "adaptive-v2") != 0
+                && strcmp(optarg, "damps") != 0
                 && strcmp(optarg, "adaptive") != 0) {
                 printf("[warn] unsupported scheduler %s, keep default %s\n",
                     optarg, args->quic_cfg.mp_sched);

@@ -308,6 +308,10 @@ netins_udp_scheduler_name(int scheduler)
         return "peekaboo";
     case NETINS_UDP_SCHEDULER_BLEST:
         return "blest";
+    case NETINS_UDP_SCHEDULER_CADAMPS:
+        return "cadamps";
+    case NETINS_UDP_SCHEDULER_DAMPS:
+        return "damps";
     case NETINS_UDP_SCHEDULER_ECF:
         return "ecf";
     default:
@@ -447,6 +451,32 @@ netins_udp_set_opt(netins_udp_t *handle, int option,
         handle->backend_config.ca_config = ca;
         break;
     }
+    case NETINS_UDP_OPT_CADAMPS_CONFIG: {
+        netins_udp_cadamps_config_t cfg;
+        if (handle->role != NETINS_UDP_ROLE_CLIENT || !value || value_len != sizeof(cfg)) {
+            return netins_udp_set_error(handle, EINVAL, "expected client CaDaMPS configuration");
+        }
+        memcpy(&cfg, value, sizeof(cfg));
+        if (!(cfg.budget > 0 && cfg.budget <= 6000000
+              && cfg.price[0] >= 0 && cfg.price[0] <= 1000000
+              && cfg.price[1] >= 0 && cfg.price[1] <= 1000000)) {
+            return netins_udp_set_error(handle, EINVAL, "invalid CaDaMPS prices or budget");
+        }
+        handle->backend_config.cadamps = cfg;
+        break;
+    }
+    case NETINS_UDP_OPT_DAMPS_DEADLINE_MS: {
+        uint32_t ms;
+        if (!value || value_len != sizeof(ms)) {
+            return netins_udp_set_error(handle, EINVAL, "expected uint32_t DaMPS deadline");
+        }
+        memcpy(&ms, value, sizeof(ms));
+        if (ms == 0 || ms > 10000) {
+            return netins_udp_set_error(handle, EINVAL, "DaMPS deadline must be 1..10000 ms");
+        }
+        handle->backend_config.damps_deadline_ms = ms;
+        break;
+    }
     case NETINS_UDP_OPT_ADAPTIVE_WARMUP_US:
         if (value == NULL || value_len != sizeof(uint64_t)) {
             return netins_udp_set_error(handle, EINVAL,
@@ -525,6 +555,9 @@ netins_udp_set_opt(netins_udp_t *handle, int option,
             handle->backend_config.has_scheduler = 0;
             handle->backend_config.scheduler[0] = '\0';
             break;
+        }
+        if (scheduler == NETINS_UDP_SCHEDULER_CADAMPS && handle->role != NETINS_UDP_ROLE_CLIENT) {
+            return netins_udp_set_error(handle, EINVAL, "CaDaMPS requires a client sender");
         }
         const char *name = netins_udp_scheduler_name(scheduler);
         if (name == NULL) {
@@ -822,6 +855,12 @@ netins_udp_connect(netins_udp_t *client, const char *host, uint16_t port)
             "invalid client, host, port, or state");
     }
 
+    if (!strcmp(client->backend_config.scheduler, "cadamps")
+        && (!client->backend_config.has_interfaces || client->backend_config.interface_count != 2
+            || !client->backend_config.cadamps.budget
+            || !strcmp(client->backend_config.interfaces[0], client->backend_config.interfaces[1]))) {
+        return netins_udp_set_error(client, EINVAL, "CaDaMPS requires two distinct interfaces and a cost configuration");
+    }
     client->state = NETINS_UDP_STATE_CONNECTING;
     int backend_created = 0;
     mini_backend_log_scope_enter(&client->backend_config);
@@ -1474,7 +1513,9 @@ netins_udp_stream_get_snapshot(netins_udp_stream_t *stream,
     snapshot->reorder_bytes = backend_snapshot.reorder_bytes;
     snapshot->reorder_capacity = backend_snapshot.reorder_capacity;
     snapshot->reorder_high_water = backend_snapshot.reorder_high_water;
-    snapshot->reserved[NETINS_UDP_REORDER_VALID] = 1;
+    snapshot->reserved[NETINS_UDP_REORDER_VALID] = !backend_snapshot.reorder_clock_failed;
+    snapshot->reserved[NETINS_UDP_DELIVERY_VALID] = backend_snapshot.delivery_valid;
+    snapshot->reserved[NETINS_UDP_DELIVERED_OFFSET] = backend_snapshot.delivered_offset;
     snapshot->reserved[NETINS_UDP_REORDER_WAIT_COUNT] = backend_snapshot.reorder_wait_count;
     snapshot->reserved[NETINS_UDP_REORDER_WAIT_SUM_US] = backend_snapshot.reorder_wait_sum_us;
     snapshot->reserved[NETINS_UDP_REORDER_WAIT_MAX_US] = backend_snapshot.reorder_wait_max_us;

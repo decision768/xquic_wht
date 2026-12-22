@@ -45,7 +45,7 @@ video_player_init(video_player_t *p, video_buffer_config_t c, video_logs_t logs)
     p->capacity = frames(c.max_ms);
     if (logs.receive) fprintf(logs.receive, "frame_id,pts_90k,keyframe,ts_bytes,"
         "scheduled_us,submit_us,submit_unix_us,receive_us,receive_unix_us,status\n");
-    if (logs.play) fprintf(logs.play, "frame_id,play_us,status,buffer_frames\n");
+    if (logs.play) fprintf(logs.play, "frame_id,play_us,status,buffer_frames,decodable\n");
     if (logs.buffer) fprintf(logs.buffer, "sample_us,frames,buffer_us,state\n");
     if (logs.events) fprintf(logs.events, "start_us,end_us,duration_us,is_stall\n");
     return 0;
@@ -138,9 +138,26 @@ advance(video_player_t *p, uint64_t until, int drain)
             p->head = (p->head + 1) % p->capacity;
             --p->count;
         }
+        /* Synthetic source has a closed GOP every second. Preserve the
+         * original transport slot counts; estimate I-frame dependency separately. */
+        if (p->next % VIDEO_FPS == 0) {
+            if (!present) {
+                ++p->missing_keys;
+                if (!p->recovering) p->recovery_start = tick;
+                p->recovering = 1;
+            } else if (p->recovering) {
+                uint64_t elapsed = tick - p->recovery_start;
+                ++p->recoveries;
+                p->recovery_total_us += elapsed;
+                if (elapsed > p->recovery_max_us) p->recovery_max_us = elapsed;
+                p->recovering = 0;
+            }
+        }
+        if (present && p->recovering) ++p->dependency_lost;
         if (p->logs.play)
-            fprintf(p->logs.play, "%u,%" PRIu64 ",%s,%u\n",
-                    p->next, tick, present ? "played" : "missing", p->count);
+            fprintf(p->logs.play, "%u,%" PRIu64 ",%s,%u,%u\n",
+                    p->next, tick, present ? "played" : "missing", p->count,
+                    (unsigned)(present && !p->recovering));
         ++p->next;
     }
     if (!drain) sample_until(p, until);
@@ -234,10 +251,16 @@ video_player_report(const video_player_t *p, FILE *out)
 {
     if (p->error || !p->ended) return -1;
     uint64_t observation = media_time(p->planned) + p->wait_us;
+    unsigned keys = (p->planned + VIDEO_FPS - 1) / VIDEO_FPS;
+    unsigned decodable = p->played - p->dependency_lost;
     int rc = fprintf(out,
         "{\n  \"mode\": \"virtual_playback\", \"height\": %u, \"fps\": %u,\n"
         "  \"buffer_ms\": %u, \"resume_ms\": %u, \"stall_threshold_ms\": %u, \"max_buffer_ms\": %u,\n"
         "  \"planned\": %u, \"received\": %u, \"played\": %u, \"source_missing\": %u,\n"
+        "  \"missing_keyframes\": %u, \"keyframe_loss_ratio\": %.9f,\n"
+        "  \"dependency_lost\": %u, \"decodable_frames\": %u, \"decodable_fps\": %.6f,\n"
+        "  \"keyframe_recoveries\": %u, \"keyframe_recovery_total_us\": %" PRIu64 ",\n"
+        "  \"keyframe_recovery_max_us\": %" PRIu64 ", \"awaiting_keyframe\": %u,\n"
         "  \"overflow\": %u, \"late\": %u, \"ts_bytes\": %" PRIu64 ", \"stream_bytes\": %" PRIu64 ",\n"
         "  \"startup_us\": %" PRIu64 ", \"first_frame_us\": %" PRIu64 ", \"play_start_us\": %" PRIu64 ",\n"
         "  \"observation_us\": %" PRIu64 ", \"effective_fps\": %.6f,\n"
@@ -246,7 +269,10 @@ video_player_report(const video_player_t *p, FILE *out)
         "  \"peak_frames\": %u, \"mean_buffer_ms\": %.3f, \"mean_queue_ms\": %.3f\n}\n",
         p->height, VIDEO_FPS, p->config.startup_ms, p->config.resume_ms,
         p->config.stall_ms, p->config.max_ms, p->planned, p->received, p->played,
-        p->planned - p->received, p->overflow, p->late, p->ts_bytes, p->offset,
+        p->planned - p->received, p->missing_keys, (double)p->missing_keys / keys,
+        p->dependency_lost, decodable, decodable * 1e6 / observation,
+        p->recoveries, p->recovery_total_us, p->recovery_max_us, p->recovering,
+        p->overflow, p->late, p->ts_bytes, p->offset,
         p->start - p->first_byte, p->first_frame, p->start, observation,
         p->played * 1e6 / observation, p->underflows, p->wait_us, p->stalls, p->stall_us,
         p->max_stall, (double)p->stall_us / observation, p->peak,

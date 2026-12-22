@@ -107,6 +107,7 @@ typedef struct xqc_packet_out_s {
 
     /* Multipath */
     uint8_t                 po_path_flag;
+    uint8_t                 po_damps_arm;  /* 1-based, 0 means no feedback */
     uint64_t                po_path_id;
     unsigned int            po_cc_size; /* TODO: check cc size != send size */
 
@@ -122,6 +123,7 @@ typedef struct xqc_packet_out_s {
     /* ping notification */
     xqc_ping_record_t      *po_pr;
 
+    xqc_usec_t              po_damps_deadline;
     xqc_usec_t              po_sched_cwnd_blk_ts;
     xqc_usec_t              po_send_cwnd_blk_ts;
     xqc_usec_t              po_send_pacing_blk_ts;

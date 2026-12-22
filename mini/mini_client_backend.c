@@ -119,6 +119,9 @@ mini_backend_client_apply_config(xqc_mini_cli_args_t *args,
     }
     args->observer_config = config->observer;
     args->quic_cfg.adaptive_warmup_us = config->adaptive_warmup_us;
+    args->quic_cfg.damps_deadline_ms = config->damps_deadline_ms;
+    args->quic_cfg.cadamps_budget = config->cadamps.budget;
+    memcpy(args->quic_cfg.cadamps_price, config->cadamps.price, sizeof(config->cadamps.price));
     args->stream_api_enabled = config->stream_mode != 0;
     if (config->has_zlog) {
         args->env_cfg.use_zlog = config->zlog_enabled;

@@ -77,8 +77,14 @@ def clocks(samples, frame_pairs, limit):
 
 def paths(client, first_time, final_time, prices):
     by_id = defaultdict(list)
+    active = defaultdict(set)
+    states_known = True
     for row in rows(client / "path_metrics.csv"):
         by_id[int(row["path_id"])].append(row)
+        if not row.get("state"):
+            states_known = False
+        elif int(row["state"]) == 2:  # NETINS_UDP_PATH_ACTIVE
+            active[int(row["elapsed_us"])].add(row["interface"])
     result = []
     for pid, group in sorted(by_id.items()):
         times = [int(r["elapsed_us"]) for r in group]
@@ -108,7 +114,9 @@ def paths(client, first_time, final_time, prices):
         if complete and all(p[key] is not None for p in result):
             return sum(p[key] for p in result)
         return None
+    active_pairs = [sorted(names) for names in set(map(frozenset, active.values()))]
     return dict(complete=complete, paths=result, wire_bytes=add("wire_bytes"),
+                active_interface_sets=sorted(active_pairs) if states_known and by_id else None,
                 retrans_bytes=add("retrans_bytes"), reinjected_bytes=add("reinjected_bytes"),
                 estimated_cost=add("estimated_cost"), stream_packet_bytes=add("stream_packet_bytes"))
 
@@ -138,6 +146,22 @@ def analyze(client, server, limit_us=5000, prices=None):
             and all(r["status"] in ("buffered", "late", "overflow") for r in received.values()),
             "frame accounting mismatch")
     play["missing_ratio"] = (n-len(shown)) / n
+    if "decodable_frames" in play:
+        keys = set(range(0, n, 30))
+        decodable_count = 0
+        for i, slot in played.items():
+            valid = i in shown and (i - i % 30) in shown
+            require(slot["decodable"] == str(int(valid)), f"decode mismatch at {i}")
+            decodable_count += valid
+        require(decodable_count == play["decodable_frames"] and
+                len(shown) - decodable_count == play["dependency_lost"] and
+                len(keys - shown) == play["missing_keyframes"], "keyframe accounting mismatch")
+        count = play["keyframe_recoveries"]
+        play["mean_keyframe_recovery_us"] = play["keyframe_recovery_total_us"]/count if count else None
+    if "expired" in info:
+        require(info["expired"] == sum(r.get("drop_reason") == "expired" for r in source.values())
+                and all((r["status"] == "dropped") == (r.get("drop_reason") in ("expired", "queue_full"))
+                        for r in source.values()), "drop reason mismatch")
     require(sum(int(r["ts_bytes"]) for r in received.values()) == info["ts_bytes"] == play["ts_bytes"]
             and info["stream_bytes"] == play["stream_bytes"] == info["ts_bytes"]+56*len(received),
             "byte accounting mismatch")
@@ -164,6 +188,7 @@ def analyze(client, server, limit_us=5000, prices=None):
         hold = int(played[i]["play_us"]) - arrival if i in shown else None
         require(queue >= 0 and write >= 0 and (hold is None or hold >= 0), "local timestamp inversion")
         records.append(dict(frame_id=i, keyframe=int(tx["keyframe"]), source_queue_us=queue,
+                            decodable=played[i].get("decodable"),
                             submit_duration_us=write, playback_queue_us=hold,
                             submit_to_receive_us=rx_wall-wall, delivery_us=rx_wall-wall+queue,
                             simulated_e2e_us=None if hold is None else rx_wall-wall+queue+hold))

@@ -31,6 +31,8 @@ typedef struct {
     video_slot_t queue[VIDEO_BUFFER_LIMIT];
     unsigned head, count, peak, next, played, overflow, late;
     unsigned started, waiting, ended, underflows, stalls, samples;
+    unsigned missing_keys, dependency_lost, recovering, recoveries;
+    uint64_t recovery_start, recovery_total_us, recovery_max_us;
     uint64_t queue_time, start, wait_at, wait_us, stall_us, max_stall, sample_at, sum_depth;
     const char *error;
 } video_player_t;

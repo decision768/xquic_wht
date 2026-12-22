@@ -153,6 +153,7 @@ xqc_packet_out_copy(xqc_packet_out_t *dst, xqc_packet_out_t *src)
     xqc_connection_t *arrival_owner = dst->po_arrival_owner;
     uint64_t arrival_uid = dst->po_arrival_uid;
     xqc_memcpy(dst, src, sizeof(xqc_packet_out_t));
+    dst->po_damps_arm = 0;
     dst->po_arrival_uid = arrival_uid;
     dst->po_arrival_owner = arrival_owner;
     dst->po_arrival_trace = dst->po_arrival_legacy = dst->po_arrival_prediction_valid = dst->po_arrival_eligible = 0;
@@ -223,6 +224,10 @@ xqc_packet_out_get(xqc_send_queue_t *send_queue)
 
 return_po:
     packet_out->po_arrival_owner = send_queue->sndq_conn;
+    uint32_t damps_ms = send_queue->sndq_conn->conn_settings.scheduler_params.damps_deadline_ms;
+    if (damps_ms) {
+        packet_out->po_damps_deadline = xqc_monotonic_timestamp() + (uint64_t) damps_ms * 1000;
+    }
     packet_out->po_arrival_uid = send_queue->sndq_conn->arrival_next_packet_uid == UINT64_MAX
         ? 0 : ++send_queue->sndq_conn->arrival_next_packet_uid;
     reserved_size = 0;

@@ -12,8 +12,9 @@
 
 typedef struct {
     const char *host, *profile, *dir, *out, *scheduler;
-    uint32_t port, duration, queue, timeout;
+    uint32_t port, duration, queue, timeout, backlog, damps_ms;
     int algorithm;
+    netins_udp_cadamps_config_t cost;
     netins_udp_interfaces_t interfaces;
 } options_t;
 
@@ -28,8 +29,9 @@ usage(void)
 {
     fprintf(stderr, "netins_udp_video_client --server IPv4 [--port 18470]"
         " [--resolution 1080p|2k|4k] [--video-dir ./video] [--duration 180]"
-        " [--scheduler adaptive|original_minrtt|blest|ecf] [--interface NAME]..."
-        " [--queue-frames 30] [--timeout-ms 60000] [--output NEW_DIR]\n"
+        " [--scheduler adaptive|original_minrtt|blest|ecf|damps|cadamps] [--damps-deadline-ms 50] [--interface NAME]..."
+        " [--price IFACE=VALUE --price IFACE=VALUE] [--cadamps-budget 10]"
+        " [--queue-frames 30] [--max-backlog-ms 500] [--timeout-ms 60000] [--output NEW_DIR]\n"
         "Fixed 30 fps. Loops automatically until duration (seconds).\n");
 }
 
@@ -45,11 +47,50 @@ number(const char *s, uint32_t max, uint32_t *out)
 }
 
 static int
+cost_value(const char *s, double max, double *out)
+{
+    char *end;
+    errno = 0;
+    double value = strtod(s, &end);
+    if (errno || s == end || *end || !(value >= 0 && value <= max)) return -1;
+    *out = value;
+    return 0;
+}
+
+static int
+configure_prices(options_t *o, const char **prices, unsigned count)
+{
+    if (o->interfaces.interface_count != 2 || count == 1) return -1;
+    if (!o->cost.budget) o->cost.budget = 10;
+    if (!count) {
+        prices[0] = "rmnet_data0=1";
+        prices[1] = "usb0=3";
+    }
+    unsigned seen = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        const char *eq = strchr(prices[i], '=');
+        if (!eq || eq == prices[i]) return -1;
+        size_t len = (size_t)(eq - prices[i]);
+        unsigned j;
+        for (j = 0; j < 2; ++j) {
+            const char *name = o->interfaces.names[j];
+            if (strlen(name) == len && !strncmp(name, prices[i], len)) break;
+        }
+        if (j == 2 || (seen & (1u << j))
+            || cost_value(eq + 1, 1000000, &o->cost.price[j])) return -1;
+        seen |= 1u << j;
+    }
+    return 0;
+}
+
+static int
 parse(int argc, char **argv, options_t *o)
 {
+    const char *prices[2];
+    unsigned price_count = 0;
     *o = (options_t){.port = 18470, .dir = "./video", .out = "video_run",
         .profile = "1080p", .duration = 180, .scheduler = "adaptive",
-        .queue = 30, .timeout = 60000, .interfaces = NETINS_UDP_INTERFACES_INITIALIZER};
+        .queue = 30, .backlog = 500, .timeout = 60000, .interfaces = NETINS_UDP_INTERFACES_INITIALIZER};
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--loop")) continue;
@@ -66,6 +107,15 @@ parse(int argc, char **argv, options_t *o)
             if (number(v, 86400, &o->duration)) return -1;
         } else if (!strcmp(arg, "--queue-frames")) {
             if (number(v, VIDEO_MAX_QUEUE, &o->queue)) return -1;
+        } else if (!strcmp(arg, "--price")) {
+            if (price_count == 2) return -1;
+            prices[price_count++] = v;
+        } else if (!strcmp(arg, "--cadamps-budget")) {
+            if (cost_value(v, 6000000, &o->cost.budget) || !o->cost.budget) return -1;
+        } else if (!strcmp(arg, "--damps-deadline-ms")) {
+            if (number(v, 10000, &o->damps_ms)) return -1;
+        } else if (!strcmp(arg, "--max-backlog-ms")) {
+            if (number(v, 10000, &o->backlog)) return -1;
         } else if (!strcmp(arg, "--timeout-ms")) {
             if (number(v, 3600000, &o->timeout)) return -1;
         } else if (!strcmp(arg, "--interface")) {
@@ -82,7 +132,15 @@ parse(int argc, char **argv, options_t *o)
     else if (!strcmp(o->scheduler, "original_minrtt")) o->algorithm = NETINS_UDP_SCHEDULER_ORIGINAL_MINRTT;
     else if (!strcmp(o->scheduler, "blest")) o->algorithm = NETINS_UDP_SCHEDULER_BLEST;
     else if (!strcmp(o->scheduler, "ecf")) o->algorithm = NETINS_UDP_SCHEDULER_ECF;
+    else if (!strcmp(o->scheduler, "damps")) o->algorithm = NETINS_UDP_SCHEDULER_DAMPS;
+    else if (!strcmp(o->scheduler, "cadamps")) o->algorithm = NETINS_UDP_SCHEDULER_CADAMPS;
     else return -1;
+    if (o->algorithm == NETINS_UDP_SCHEDULER_CADAMPS) {
+        if (configure_prices(o, prices, price_count)) return -1;
+    } else if (price_count || o->cost.budget) return -1;
+    if (o->algorithm == NETINS_UDP_SCHEDULER_DAMPS || o->algorithm == NETINS_UDP_SCHEDULER_CADAMPS) {
+        if (!o->damps_ms) o->damps_ms = 50;
+    } else if (o->damps_ms) return -1;
     return o->host ? 0 : -1;
 }
 
@@ -125,6 +183,10 @@ connect_video(transport_t *t, const options_t *o)
     if (!t->client
         || netins_udp_set_opt(t->client, NETINS_UDP_OPT_STREAM_MODE, &enabled, sizeof(enabled))
         || netins_udp_set_opt(t->client, NETINS_UDP_OPT_SCHEDULER, &o->algorithm, sizeof(o->algorithm))
+        || (o->cost.budget && netins_udp_set_opt(t->client, NETINS_UDP_OPT_CADAMPS_CONFIG,
+            &o->cost, sizeof(o->cost)))
+        || (o->damps_ms && netins_udp_set_opt(t->client, NETINS_UDP_OPT_DAMPS_DEADLINE_MS,
+            &o->damps_ms, sizeof(o->damps_ms)))
         || netins_udp_set_opt(t->client, NETINS_UDP_OPT_CONGESTION_CONTROL, &cc, sizeof(cc))
         || (o->interfaces.interface_count && netins_udp_set_opt(t->client,
             NETINS_UDP_OPT_INTERFACES, &o->interfaces, sizeof(o->interfaces)))
@@ -139,6 +201,17 @@ send_bytes(void *ctx, const unsigned char *data, size_t len, size_t *accepted)
     transport_t *t = ctx;
     if (!netins_udp_stream_write(t->stream, data, len, 0, accepted)) return 0;
     return errno ? errno : EIO;
+}
+
+static int
+delivery(void *ctx, uint64_t *offset)
+{
+    transport_t *t = ctx;
+    netins_udp_stream_snapshot_t s = NETINS_UDP_STREAM_SNAPSHOT_INITIALIZER;
+    if (netins_udp_stream_get_snapshot(t->stream, &s)
+        || !s.reserved[NETINS_UDP_DELIVERY_VALID] || s.last_error) return EIO;
+    *offset = s.reserved[NETINS_UDP_DELIVERED_OFFSET];
+    return 0;
 }
 
 static int
@@ -199,7 +272,7 @@ main(int argc, char **argv)
     FILE *endpoint = NULL;
     transport_t t = {0};
     video_run_t r = {.planned = o.duration * VIDEO_FPS, .capacity = o.queue,
-                     .timeout_ms = o.timeout};
+                     .timeout_ms = o.timeout, .backlog_ms = o.backlog, .delivery = delivery};
     video_io_t io = {&t, monotonic_us, unix_us, wait_until, send_bytes, sample};
     netins_udp_stream_result_t result = NETINS_UDP_STREAM_RESULT_INITIALIZER;
     if (mkdir(o.out, 0755)
@@ -260,15 +333,18 @@ done:
         if (!info) return 1;
         int rc = fprintf(info, "{\"resolution\":\"%s\",\"scheduler\":\"%s\","
             "\"planned\":%u,\"sent\":%u,\"dropped\":%u,\"retries\":%" PRIu64
+            ",\"cadamps_budget\":%.17g,\"cadamps_prices\":[%.17g,%.17g]"
+            ",\"damps_deadline_ms\":%u,\"max_backlog_ms\":%u,\"expired\":%u,\"inflight_peak\":%u"
             ",\"queue_peak\":%u,\"ts_bytes\":%" PRIu64 ",\"stream_bytes\":%" PRIu64 "}\n",
             o.profile, o.scheduler, r.planned, r.sent, r.dropped, r.retries,
-            r.peak, r.payload_bytes, r.accepted);
+            o.cost.budget, o.cost.price[0], o.cost.price[1],
+            o.damps_ms, r.backlog_ms, r.expired, r.inflight_peak, r.peak, r.payload_bytes, r.accepted);
         if (fclose(info) || rc < 0) failed = 1;
     }
     printf("[video_result] success=%d resolution=%s scheduler=%s fps=30 planned=%u"
-           " generated=%u sent=%u dropped=%u queue_peak=%u retries=%" PRIu64
+           " generated=%u sent=%u dropped=%u expired=%u inflight_peak=%u queue_peak=%u retries=%" PRIu64
            " ts_bytes=%" PRIu64 " accepted=%" PRIu64 " peer_received=%" PRIu64 "\n",
            !failed, o.profile, o.scheduler, r.planned, r.generated, r.sent, r.dropped,
-           r.peak, r.retries, r.payload_bytes, r.accepted, result.peer_received_bytes);
+           r.expired, r.inflight_peak, r.peak, r.retries, r.payload_bytes, r.accepted, result.peer_received_bytes);
     return failed;
 }

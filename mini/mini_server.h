@@ -70,6 +70,7 @@ typedef struct xqc_mini_svr_quic_config_s
     int         mp_diag;
     uint32_t    mp_diag_interval_ms;
     uint64_t    adaptive_warmup_us;
+    uint32_t    damps_deadline_ms;
     xqc_ca_config_t ca_config;
 
     /* congestion control */

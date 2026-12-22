@@ -1,5 +1,6 @@
 #include <xquic/xqc_observer_clock.h>
 #include <xquic/xqc_ca_adaptive.h>
+#include "src/transport/scheduler/xqc_scheduler_damps.h"
 /**
  * @file mini_server_cb.c contains callbacks definitions for mini_server, including:
  * 1. engine callbacks
@@ -171,6 +172,13 @@ xqc_mini_cli_h3_conn_create_notify(xqc_h3_conn_t *conn, const xqc_cid_t *cid, vo
         return XQC_ERROR;
     }
 
+    /* Bind before HTTP/3 can queue its first STREAM packet. */
+    xqc_mini_cli_quic_config_t *cfg = &user_conn->ctx->args->quic_cfg;
+    if (!strcmp(cfg->mp_sched, "cadamps")
+        && xqc_cadamps_bind(xqc_h3_conn_get_xqc_conn(conn), 0, user_conn->paths[0].path_id,
+                             cfg->cadamps_price, cfg->cadamps_budget)) {
+        return XQC_ERROR;
+    }
     user_conn->h3_conn = conn;
     memcpy(&user_conn->cid, cid, sizeof(xqc_cid_t));
 

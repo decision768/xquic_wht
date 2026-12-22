@@ -293,6 +293,7 @@ set(
     "src/transport/scheduler/xqc_scheduler_peekaboo.c"
     "src/transport/scheduler/xqc_scheduler_blest.c"
     "src/transport/scheduler/xqc_scheduler_ecf.c"
+    "src/transport/scheduler/xqc_scheduler_damps.c"
 )
 
 if(XQC_ENABLE_MP_INTEROP)

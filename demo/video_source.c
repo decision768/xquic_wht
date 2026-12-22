@@ -102,33 +102,55 @@ header(unsigned char *p, const video_source_t *s, const video_run_t *r,
     put_be(p + 48, wall, 8);
 }
 
+typedef struct {
+    uint32_t id;
+    uint64_t end;
+} outstanding_t;
+
+static void
+drop_frame(video_source_t *s, video_run_t *r, uint32_t id, int expired)
+{
+    ++r->dropped;
+    r->expired += expired;
+    fprintf(r->log, "%u,%u,%" PRIu64 ",%u,%u,%" PRIu64 ",,,,dropped,%s\n",
+            id, id / VIDEO_FRAMES, (uint64_t)id * 3000, (unsigned)(id % VIDEO_FPS == 0),
+            s->index[id % VIDEO_FRAMES].length, r->origin_us + due(id),
+            expired ? "expired" : "queue_full");
+}
+
+static void
+enqueue_due(video_source_t *s, video_run_t *r, uint32_t *ids, uint32_t head,
+            uint32_t *count, uint64_t elapsed)
+{
+    while (r->generated < r->planned && due(r->generated) <= elapsed) {
+        uint32_t id = r->generated++;
+        if (*count == r->capacity) {
+            drop_frame(s, r, id, 0);
+        } else {
+            ids[(head + *count) % r->capacity] = id;
+            if (++*count > r->peak) r->peak = *count;
+        }
+    }
+}
+
 static int
 pump(video_source_t *s, video_run_t *r, const video_io_t *io, unsigned char *buf)
 {
     /* Queue only frame IDs. The source is immutable and seekable. The head
      * remains reserved until its entire record is accepted, including retries. */
     uint32_t ids[VIDEO_MAX_QUEUE], head = 0, count = 0;
+    outstanding_t pending[VIDEO_MAX_QUEUE];
+    unsigned first = 0, inflight = 0;
+    uint64_t acknowledged = 0, budget = (uint64_t)r->backlog_ms * 1000;
+    unsigned window = (r->backlog_ms * VIDEO_FPS + 999) / 1000;
     size_t used = 0, length = 0;
     uint64_t sample_at = 0, submit = 0, wall = 0, progress = 0;
     fprintf(r->log, "frame_id,loop_id,pts_90k,keyframe,ts_bytes,scheduled_us,"
-            "submit_us,submit_unix_us,accepted_us,status\n");
+            "submit_us,submit_unix_us,accepted_us,status,drop_reason\n");
     r->origin_us = io->now();
     while (r->generated < r->planned || count) {
         uint64_t now = io->now(), elapsed = now - r->origin_us;
-        /* Catch up all due slots before freeing space after any slow I/O. */
-        while (r->generated < r->planned && due(r->generated) <= elapsed) {
-            uint32_t id = r->generated++;
-            if (count == r->capacity) {
-                ++r->dropped;
-                fprintf(r->log, "%u,%u,%" PRIu64 ",%u,%u,%" PRIu64 ",,,,dropped\n",
-                        id, id / VIDEO_FRAMES, (uint64_t)id * 3000,
-                        (unsigned)(id % VIDEO_FPS == 0), s->index[id % VIDEO_FRAMES].length,
-                        r->origin_us + due(id));
-            } else {
-                ids[(head + count++) % r->capacity] = id;
-                if (count > r->peak) r->peak = count;
-            }
-        }
+        enqueue_due(s, r, ids, head, &count, elapsed);
         if (elapsed >= sample_at) {
             if (io->sample(io->ctx, elapsed, count) || ferror(r->log)) return EIO;
             sample_at = (elapsed / 100000 + 1) * 100000;
@@ -141,6 +163,36 @@ pump(video_source_t *s, video_run_t *r, const video_io_t *io, unsigned char *buf
             continue;
         }
         uint32_t id = ids[head];
+        /* Bound the entire unconfirmed media window, including QUIC, rather
+         * than just bytes currently in the local Mini send queue. Never
+         * abandon a VDO1 record once any of its bytes have been accepted. */
+        if (budget && !used) {
+            if (inflight) {
+                uint64_t delivered;
+                int rc = r->delivery(io->ctx, &delivered);
+                if (rc) return rc;
+                if (delivered < acknowledged || delivered > r->accepted) return EPROTO;
+                acknowledged = delivered;
+                while (inflight && pending[first].end <= delivered) {
+                    first = (first + 1) % VIDEO_MAX_QUEUE;
+                    --inflight;
+                }
+            }
+            now = io->now();
+            if (now - r->origin_us - due(id) >= budget) {
+                enqueue_due(s, r, ids, head, &count, now - r->origin_us);
+                drop_frame(s, r, id, 1);
+                head = (head + 1) % r->capacity;
+                --count;
+                length = 0;
+                continue;
+            }
+            if (inflight && (inflight >= window ||
+                due(id) - due(pending[first].id) >= budget)) {
+                io->wait_until(now + 1000 < wake ? now + 1000 : wake);
+                continue;
+            }
+        }
         video_entry_t entry = s->index[id % VIDEO_FRAMES];
         if (!length) {
             if (fseek(s->ts, (long)entry.offset, SEEK_SET)
@@ -150,12 +202,16 @@ pump(video_source_t *s, video_run_t *r, const video_io_t *io, unsigned char *buf
                 if (buf[VIDEO_HEADER + j] != 0x47) return EINVAL;
             length = VIDEO_HEADER + entry.length;
             progress = submit = io->now();
+            if (budget && submit - r->origin_us - due(id) >= budget) continue;
             wall = io->wall();
             header(buf, s, r, id, entry.length, submit, wall);
         }
         size_t accepted = 0;
         int rc = io->write(io->ctx, buf + used, length - used, &accepted);
         now = io->now();
+        /* Account for frames generated during a slow last write while the
+         * head still owns its slot. */
+        enqueue_due(s, r, ids, head, &count, now - r->origin_us);
         if (accepted > length - used) return EIO;
         used += accepted;
         r->accepted += accepted;
@@ -168,9 +224,13 @@ pump(video_source_t *s, video_run_t *r, const video_io_t *io, unsigned char *buf
             continue;
         }
         fprintf(r->log, "%u,%u,%" PRIu64 ",%u,%u,%" PRIu64 ",%" PRIu64
-                ",%" PRIu64 ",%" PRIu64 ",accepted\n",
+                ",%" PRIu64 ",%" PRIu64 ",accepted,\n",
                 id, id / VIDEO_FRAMES, (uint64_t)id * 3000, (unsigned)buf[19],
                 entry.length, r->origin_us + due(id), submit, wall, now);
+        if (budget) {
+            pending[(first + inflight) % VIDEO_MAX_QUEUE] = (outstanding_t){id, r->accepted};
+            if (++inflight > r->inflight_peak) r->inflight_peak = inflight;
+        }
         ++r->sent;
         r->payload_bytes += entry.length;
         head = (head + 1) % r->capacity;
@@ -184,6 +244,7 @@ int
 video_send(video_source_t *s, video_run_t *r, const video_io_t *io)
 {
     if (!r->capacity || r->capacity > VIDEO_MAX_QUEUE || !r->planned) return EINVAL;
+    if (r->backlog_ms && (!r->delivery || r->backlog_ms > 10000)) return EINVAL;
     unsigned char *buf = malloc(VIDEO_HEADER + s->largest);
     if (!buf) return ENOMEM;
     int result = pump(s, r, io, buf);

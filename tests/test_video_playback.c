@@ -41,6 +41,12 @@ static int deliver(void *ctx, const unsigned char *p, size_t n, size_t *accepted
     return chunk == n ? 0 : EAGAIN;
 }
 
+static int delivered_offset(void *ctx, uint64_t *delivered)
+{
+    *delivered = ((video_player_t *)ctx)->offset;
+    return 0;
+}
+
 static void end_to_end(const char *dir, const char *profile)
 {
     video_source_t src;
@@ -49,12 +55,14 @@ static void end_to_end(const char *dir, const char *profile)
     assert(!video_player_init(&v, standard, (video_logs_t){0}));
     video_io_t io = {&v, now, wall, wait_until, deliver, sample};
     video_run_t r = {.planned = VIDEO_FRAMES * 3, .capacity = 30,
-                     .timeout_ms = 1000, .log = sink()};
+                     .timeout_ms = 1000, .backlog_ms = 500,
+                     .delivery = delivered_offset, .log = sink()};
     clock_us = 5000000;
     assert(r.log && !video_send(&src, &r, &io));
     assert(!video_player_finish(&v));
     assert(v.height == src.height && v.played == 5400 && v.received == r.sent);
     assert(!v.stalls && !v.underflows && !v.late && !v.overflow);
+    assert(!v.missing_keys && !v.dependency_lost && r.inflight_peak == 1);
     assert(v.ts_bytes == r.payload_bytes && v.offset == r.accepted);
     assert(v.start - v.first_byte == 466666 && v.samples > 1800);
     printf("%s: ", profile);
@@ -126,6 +134,33 @@ static void verify_logs(void)
     assert(lines[2] == p.samples && lines[3] == p.underflows && p.stalls == 1);
 }
 
+static void keyframe_cases(void)
+{
+    video_player_t p;
+    const video_buffer_config_t cfg = {1, 1, 100, 3000};
+    assert(!video_player_init(&p, cfg, (video_logs_t){0}));
+    for (unsigned i = 0; i < 93; ++i) {
+        if (i != 30 && i != 60) frame(&p, i, 93, 0);
+    }
+    assert(!video_player_finish(&p));
+    assert(p.played == 91 && p.missing_keys == 2 && p.dependency_lost == 58);
+    assert(!p.recovering && p.recoveries == 1 && p.recovery_total_us == 2000000);
+    assert(p.recovery_max_us == 2000000);
+    assert(!video_player_init(&p, cfg, (video_logs_t){0}));
+    frame(&p, 1, 3, 0);
+    frame(&p, 2, 3, 0);
+    assert(!video_player_finish(&p));
+    assert(p.recovering && !p.recoveries && p.missing_keys == 1 && p.dependency_lost == 2);
+    /* Capacity one: key 30 overflows but the next P frame is buffered. */
+    assert(!video_player_init(&p, (video_buffer_config_t){1,1,100,33}, (video_logs_t){0}));
+    frame(&p, 0, 32, 0);
+    frame(&p, 1, 32, 0);
+    frame(&p, 30, 32, 0);
+    frame(&p, 31, 32, 34000);
+    assert(!video_player_finish(&p));
+    assert(p.overflow == 1 && p.missing_keys == 1 && p.dependency_lost == 1);
+}
+
 static void cases(void)
 {
     video_player_t p;
@@ -195,6 +230,7 @@ static void cases(void)
 int main(int argc, char **argv)
 {
     verify_logs();
+    keyframe_cases();
     cases();
     const char *dir = argc > 1 ? argv[1] : "output/video";
     end_to_end(dir, "1080p");

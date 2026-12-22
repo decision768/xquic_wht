@@ -110,7 +110,9 @@ typedef enum netins_udp_scheduler_e {
     NETINS_UDP_SCHEDULER_ECF = 15,
     NETINS_UDP_SCHEDULER_ORIGINAL_MINRTT = 16,
     NETINS_UDP_SCHEDULER_ADAPTIVE_V2 = 17,
-    NETINS_UDP_SCHEDULER_CA_ADAPTIVE = 18
+    NETINS_UDP_SCHEDULER_CA_ADAPTIVE = 18,
+    NETINS_UDP_SCHEDULER_DAMPS = 19,
+    NETINS_UDP_SCHEDULER_CADAMPS = 20
 } netins_udp_scheduler_t;
 
 typedef enum netins_udp_congestion_control_e {
@@ -145,7 +147,10 @@ typedef enum netins_udp_opt_e {
      * Set on the sender before connect/listen (GET: server; POST: client).
      */
     NETINS_UDP_OPT_ADAPTIVE_WARMUP_US = 16,
-    NETINS_UDP_OPT_CA_CONFIG = 17
+    NETINS_UDP_OPT_CA_CONFIG = 17,
+    /* uint32_t, 1..10000 ms from packet creation. Default 50 ms. */
+    NETINS_UDP_OPT_DAMPS_DEADLINE_MS = 18,
+    NETINS_UDP_OPT_CADAMPS_CONFIG = 19
 } netins_udp_opt_t;
 
 /* Independent observer configuration. Existing API v1 structures are unchanged. */
@@ -164,6 +169,13 @@ typedef enum netins_udp_transfer_direction_e {
     NETINS_UDP_TRANSFER_GET = 1,
     NETINS_UDP_TRANSFER_POST = 2
 } netins_udp_transfer_direction_t;
+
+/* Client POST. Prices follow the two entries in NETINS_UDP_OPT_INTERFACES.
+ * The planner charges one relative price per slot, up to six per batch. */
+typedef struct {
+    double price[2];
+    double budget;
+} netins_udp_cadamps_config_t;
 
 typedef struct netins_udp_interfaces_s {
     uint32_t struct_size;
@@ -486,7 +498,10 @@ enum {
     NETINS_UDP_REORDER_VALID = 0,
     NETINS_UDP_REORDER_WAIT_COUNT = 1,
     NETINS_UDP_REORDER_WAIT_SUM_US = 2,
-    NETINS_UDP_REORDER_WAIT_MAX_US = 3
+    NETINS_UDP_REORDER_WAIT_MAX_US = 3,
+    /* Sender snapshot: ordered bytes delivered to peer callback per CREDIT. */
+    NETINS_UDP_DELIVERY_VALID = 4,
+    NETINS_UDP_DELIVERED_OFFSET = 5
 };
 
 #define NETINS_UDP_STREAM_SNAPSHOT_INITIALIZER \

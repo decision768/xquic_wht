@@ -147,6 +147,8 @@ struct mini_backend_stream_s {
     size_t send_queue_high_water;
     size_t reorder_high_water;
     uint64_t reorder_wait_count, reorder_wait_sum_us, reorder_wait_max_us;
+    uint64_t delivered_offset;
+    int reorder_clock_failed;
     uint64_t records_enqueued;
     uint64_t records_submitted;
     uint64_t records_received;
@@ -1460,6 +1462,10 @@ mini_backend_stream_get_snapshot(mini_backend_stream_t *stream,
         + stream->delivery_queue_bytes;
     snapshot->reorder_capacity = stream->receive_queue_limit;
     snapshot->reorder_high_water = stream->reorder_high_water;
+    snapshot->reorder_clock_failed = stream->reorder_clock_failed;
+    snapshot->delivery_valid = stream->data_role == MINI_STREAM_DATA_SENDER;
+    snapshot->delivered_offset = stream->completed ? stream->peer_received_bytes
+                                                 : stream->delivered_offset;
     snapshot->reorder_wait_count = stream->reorder_wait_count;
     snapshot->reorder_wait_sum_us = stream->reorder_wait_sum_us;
     snapshot->reorder_wait_max_us = stream->reorder_wait_max_us;
@@ -1719,7 +1725,12 @@ mini_stream_insert_receive_locked(mini_backend_stream_t *stream,
 {
     /* Exclude partial records and delivery-worker time. All records unblocked
      * by this insertion become ready at the same timestamp. */
-    uint64_t arrived = mini_stream_now();
+    struct timespec ts;
+    uint64_t arrived = 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        arrived = (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+    }
+    if (!arrived) stream->reorder_clock_failed = 1;
     if (chunk->offset > stream->reorder.next_offset) {
         chunk->blocked_since_us = arrived;
     }
@@ -2014,6 +2025,12 @@ mini_stream_receive_sender_control_locked(mini_backend_stream_t *stream,
                 || receipt.digest < stream->send_records_reserved)
             {
                 return mini_stream_fail_locked(stream, EPROTO);
+            }
+            /* Receiver advertises its delivered offset plus its fixed window.
+             * Do not report local lane submission as remote delivery. */
+            uint64_t delivered = receipt.total_bytes - receipt.detail;
+            if (delivered >= stream->delivered_offset && delivered <= stream->accepted_bytes) {
+                stream->delivered_offset = delivered;
             }
             stream->peer_credit_received = 1;
             stream->send_credit_limit = receipt.total_bytes;

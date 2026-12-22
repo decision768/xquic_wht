@@ -6,6 +6,7 @@ import csv
 import ipaddress
 import json
 import os
+import re
 import shlex
 import statistics
 import sys
@@ -19,7 +20,8 @@ import stream_api_benchmark as stream
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import video_metrics
 
-SCHEDULERS = ("adaptive", "original_minrtt", "blest", "ecf")
+SCHEDULERS = ("adaptive", "original_minrtt", "blest", "ecf", "damps", "cadamps")
+DEADLINE_SCHEDULERS = ("damps", "cadamps")
 PROFILES = ("1080p", "2k", "4k")
 FILES = {
     "client": ("client_result.json", "frame_send.csv", "stream_metrics.csv", "path_metrics.csv"),
@@ -50,8 +52,13 @@ def parse_args(argv=None):
     p.add_argument("--schedulers", nargs="+", choices=SCHEDULERS, default=["adaptive"])
     p.add_argument("--modes", nargs="+", choices=stream.MODE_INTERFACES, default=["agg"])
     p.add_argument("--output", type=Path, help="new local result directory")
+    p.add_argument("--cadamps-budget", type=float, default=10.0,
+                   help="CaDaMPS relative price budget per batch of up to six packets")
     p.add_argument("--price", action="append", default=[], metavar="IFACE=COST_PER_MIB")
+    p.add_argument("--effective-share-pct", type=float, default=1.0,
+                   help="minimum share on each interface for effective dual use (default 1%%)")
     limits = {
+        "max-backlog-ms": (500, 1, 10000), "damps-deadline-ms": (50, 1, 10000),
         "iterations": (1, 1, 1000), "retries": (0, 0, 10), "duration": (180, 1, 86400),
         "cooldown-s": (2, 0, 3600), "ready-timeout-s": (15, 1, 600),
         "drain-timeout-s": (120, 1, 3600), "queue-frames": (30, 1, 300),
@@ -67,6 +74,8 @@ def parse_args(argv=None):
             p.error(f"--{name} must be in [{low}, {high}]")
     if not all(1 <= x <= 65535 for x in (a.quic_port, a.board_ssh_port, a.server_ssh_port)):
         p.error("invalid port")
+    if not 0 < a.effective_share_pct <= 50:
+        p.error("--effective-share-pct must be in (0, 50]")
     if max(a.buffer_ms, a.resume_ms) > a.max_buffer_ms:
         p.error("startup and resume buffers must fit max-buffer-ms")
     if any(len(set(xs)) != len(xs) for xs in (a.resolutions, a.schedulers, a.modes)):
@@ -77,6 +86,13 @@ def parse_args(argv=None):
         a.prices = video_metrics.parse_prices(a.price)
     except ValueError as e:
         p.error(str(e))
+    if not 0 < a.cadamps_budget <= 6000000:
+        p.error("invalid CaDaMPS budget")
+    if "cadamps" in a.schedulers and "agg" in a.modes:
+        if not a.prices:
+            a.prices = {"rmnet_data0": 1.0, "usb0": 3.0}
+        if set(a.prices) != set(stream.MODE_INTERFACES["agg"]) or max(a.prices.values()) > 1000000:
+            p.error("CaDaMPS requires --price for both rmnet_data0 and usb0 (0..1000000)")
     return a
 
 
@@ -98,7 +114,13 @@ def commands(a, case, token):
     client = ["./netins_udp_video_client", "--server", a.quic_host, "--port", a.quic_port,
               "--resolution", case["resolution"], "--duration", a.duration, "--loop",
               "--scheduler", case["scheduler"], "--video-dir", a.video_dir,
-              "--queue-frames", a.queue_frames, "--timeout-ms", a.drain_timeout_s*1000]
+              "--max-backlog-ms", a.max_backlog_ms, "--queue-frames", a.queue_frames, "--timeout-ms", a.drain_timeout_s*1000]
+    if case["scheduler"] == "cadamps":
+        client.extend(["--cadamps-budget", a.cadamps_budget])
+        for name in stream.MODE_INTERFACES["agg"]:
+            client.extend(["--price", f"{name}={a.prices[name]}"])
+    if case["scheduler"] in DEADLINE_SCHEDULERS:
+        client.extend(["--damps-deadline-ms", a.damps_deadline_ms])
     for name in stream.MODE_INTERFACES[case["mode"]]:
         client.extend(["--interface", name])
     return {role: shlex.join(list(map(str, cmd)) + ["--output", token+"-"+role+"/logs"])
@@ -130,6 +152,12 @@ def preflight(a, remotes, dirs):
                   f"test -x {exe} || {{ echo 'missing {exe}' >&2; exit 1; }}",
                   f"{exe} --help >/dev/null 2>&1"]
         if role == "client":
+            if "agg" in a.modes and "cadamps" in a.schedulers:
+                checks.append(f"{exe} --help 2>&1 | grep -q -- '--cadamps-budget' || "
+                              "{ echo 'client lacks CaDaMPS support' >&2; exit 1; }")
+            if "agg" in a.modes and any(s in a.schedulers for s in DEADLINE_SCHEDULERS):
+                checks.append(f"{exe} --help 2>&1 | grep -q -- '--damps-deadline-ms' || "
+                              "{ echo 'client lacks DaMPS support' >&2; exit 1; }")
             for profile in a.resolutions:
                 for ext in ("idx", "ts"):
                     path = q(f"{a.video_dir}/{profile}.{ext}")
@@ -273,34 +301,91 @@ def transfer(a, remotes, dirs, token, cmds, folder):
             raise ValueError(f"{role} success marker missing")
 
 
+def classify_paths(network, mode, threshold):
+    # Count raw bytes across all path IDs of the same NIC before rounding.
+    totals = {}
+    for path in network["paths"]:
+        iface = path["interface"]
+        totals[iface] = totals.get(iface, 0) + path["stream_packet_bytes"]
+    total = sum(totals.values())
+    known = bool(network["complete"] and total)
+    expected = set(stream.MODE_INTERFACES[mode])
+    used = {k for k, v in totals.items() if v > 0}
+    matched = known and used == expected
+    active = network.get("active_interface_sets")
+    available = None if active is None else any(expected <= set(s) for s in active)
+    dual = matched if known and mode == "agg" else None
+    effective = None if dual is None else dual and all(
+        100 * totals[name] >= threshold * total for name in expected)
+    def pct(name):
+        return round(100 * totals.get(name, 0)/total, 4) if known else None
+    return dict(paths_match=matched, paths_complete=known, active_together=available,
+                dual_used=dual, effective_dual=effective, rmnet_pct=pct("rmnet_data0"),
+                usb_pct=pct("usb0"))
+
+
+def damps_diagnostics(log, deadline_ms):
+    # Verify that the transport actually scheduled data with the requested policy.
+    matches = re.findall(r"\[damps\] deadline_ms=(\d+) batches=(\d+) scheduled=(\d+) "
+                         r"fallback=(\d+) sampled=(\d+) estimated_on_time=(\d+)", log)
+    if len(matches) != 1:
+        raise ValueError("missing or ambiguous DaMPS transport summary")
+    ms, batches, scheduled, fallback, sampled, met = map(int, matches[0])
+    if ms != deadline_ms or not batches or not scheduled or fallback > scheduled or met > sampled:
+        raise ValueError("invalid DaMPS transport summary or deadline")
+    return dict(damps_batches=batches, damps_scheduled=scheduled, damps_fallback=fallback,
+                damps_sampled=sampled, damps_estimated_on_time=met)
+
+
+def cadamps_diagnostics(log, a):
+    records = re.findall(r"\[cadamps\] ([^\r\n]*)", log)
+    if len(records) != 1:
+        raise ValueError("missing or ambiguous CaDaMPS transport summary")
+    fields = dict(item.split("=", 1) for item in records[0].split())
+    row = damps_diagnostics("[damps] " + records[0], a.damps_deadline_ms)
+    prices = [float(fields["price0"]), float(fields["price1"])]
+    if (prices != [a.prices[n] for n in stream.MODE_INTERFACES["agg"]]
+            or float(fields["budget"]) != a.cadamps_budget or int(fields["unmapped"])):
+        raise ValueError("CaDaMPS path prices, binding or budget mismatch")
+    row.update(cadamps_deferred=int(fields["deferred"]), cadamps_over_budget=int(fields["over_budget"]),
+               cadamps_slot_cost=float(fields["slot_cost"]), cadamps_excess=float(fields["excess"]))
+    return row
+
+
 def measure(a, case, folder):
     m, _ = video_metrics.write_metrics(folder/"client", folder/"server", folder/"metrics",
                                         a.clock_limit_us, a.prices)
     c, p, n = m["client"], m["playback"], m["network"]
     if (c["scheduler"] != case["scheduler"] or c["resolution"] != case["resolution"]
+            or (case["scheduler"] in DEADLINE_SCHEDULERS and c.get("damps_deadline_ms") != a.damps_deadline_ms)
+            or (case["scheduler"] == "cadamps" and (c.get("cadamps_budget") != a.cadamps_budget
+                or c.get("cadamps_prices") != [a.prices[n] for n in stream.MODE_INTERFACES["agg"]]))
+            or c.get("max_backlog_ms") != a.max_backlog_ms or "decodable_fps" not in p
             or c["planned"] != a.duration*30 or p["buffer_ms"] != a.buffer_ms
             or p["resume_ms"] != a.resume_ms or p["stall_threshold_ms"] != a.stall_ms
             or p["max_buffer_ms"] != a.max_buffer_ms):
         raise ValueError("result does not match planned settings")
-    shares = {}
-    for path in n["paths"]:
-        if path["share_pct"] is not None:
-            iface = path["interface"]
-            shares[iface] = shares.get(iface, 0) + path["share_pct"]
-    used = {k for k, v in shares.items() if v > 0}
-    matched = n["complete"] and used == set(stream.MODE_INTERFACES[case["mode"]])
+    paths = classify_paths(n, case["mode"], a.effective_share_pct)
     delay = m["latency"]["delivery_us"] or {}
     deadlines = m["delivery_deadlines_ms"] or {}
     row = dict(clock_valid=m["clock"]["valid"], clock_reasons="|".join(m["clock"]["reasons"]),
-               paths_match=matched, source_mbps=n["source_mbps"], receive_mbps=n["receive_mbps"],
+               damps_deadline_ms=c.get("damps_deadline_ms") or None,
+               **paths, expired=c["expired"], queue_full=c["dropped"]-c["expired"],
+               inflight_peak=c["inflight_peak"], decodable_fps=p["decodable_fps"],
+               dependency_lost=p["dependency_lost"], keyframe_loss_ratio=p["keyframe_loss_ratio"],
+               recovery_us=p["mean_keyframe_recovery_us"], awaiting_keyframe=p["awaiting_keyframe"],
+               source_mbps=n["source_mbps"], receive_mbps=n["receive_mbps"],
                dropped=c["dropped"], missing_ratio=p["missing_ratio"], effective_fps=p["effective_fps"],
                startup_us=p["startup_us"], stalls=p["stalls"], stall_ratio=p["stall_ratio"],
                delivery_p95_us=delay.get("p95"), delivery_p99_us=delay.get("p99"),
-               rmnet_pct=shares.get("rmnet_data0"), usb_pct=shares.get("usb0"),
                retrans_bytes=n["retrans_bytes"], reinjected_bytes=n["reinjected_bytes"],
                wire_bytes=n["wire_bytes"], estimated_cost=n["estimated_cost"],
                client_cpu_pct=m["resources"]["client"]["cpu_pct"],
                server_cpu_pct=m["resources"]["server"]["cpu_pct"])
+    if case["scheduler"] in DEADLINE_SCHEDULERS:
+        log = (folder/"client"/"console.log").read_text(encoding="utf8", errors="replace")
+        row.update(cadamps_diagnostics(log, a) if case["scheduler"] == "cadamps"
+                   else damps_diagnostics(log, a.damps_deadline_ms))
     for ms in video_metrics.DEADLINES:
         row[f"on_time_{ms}ms"] = deadlines.get(str(ms), {}).get("ratio")
     return row
@@ -322,23 +407,49 @@ def summaries(root, rows):
     for r in rows:
         key = r["resolution"], r["mode"], r["scheduler"]
         groups.setdefault(key, []).append(r)
-    summary = []
+    summary, dual_summary = [], []
+    keys = ("source_mbps", "receive_mbps", "effective_fps", "decodable_fps", "startup_us",
+            "missing_ratio", "expired", "queue_full", "dependency_lost", "inflight_peak",
+            "keyframe_loss_ratio", "recovery_us", "stalls", "stall_ratio",
+            "delivery_p95_us", "delivery_p99_us", "rmnet_pct", "usb_pct", "wire_bytes",
+            "retrans_bytes", "reinjected_bytes", "estimated_cost", "client_cpu_pct",
+            "server_cpu_pct", "cadamps_deferred", "cadamps_over_budget", "cadamps_slot_cost",
+            "cadamps_excess", *(f"on_time_{ms}ms" for ms in video_metrics.DEADLINES))
+
+    def aggregate(base, samples):
+        result = dict(base, included=len(samples),
+                      clock_valid=sum(r["clock_valid"] for r in samples),
+                      awaiting_keyframe=sum(r["awaiting_keyframe"] for r in samples))
+        for key in keys:
+            values = [r[key] for r in samples if r.get(key) is not None]
+            result["mean_"+key] = statistics.mean(values) if values else None
+        return result
+
     for (profile, mode, scheduler), group in groups.items():
         ok = [r for r in group if r["status"] == "ok"]
-        valid = [r for r in ok if r["paths_match"]]
-        out = dict(resolution=profile, mode=mode, scheduler=scheduler,
-                   cases=len({r["iteration"] for r in group}), attempts=len(group),
-                   successful=len(ok), paths_matched=len(valid),
-                   clock_and_paths_valid=sum(r["clock_valid"] for r in valid))
-        for key in ("source_mbps", "receive_mbps", "effective_fps", "startup_us", "missing_ratio",
-                    "stalls", "stall_ratio", "delivery_p95_us", "delivery_p99_us", "rmnet_pct",
-                    "usb_pct", "wire_bytes", "retrans_bytes", "reinjected_bytes", "estimated_cost",
-                    "client_cpu_pct", "server_cpu_pct",
-                    *(f"on_time_{ms}ms" for ms in video_metrics.DEADLINES)):
-            samples = [r[key] for r in valid if r[key] is not None]
-            out["mean_"+key] = statistics.mean(samples) if samples else None
-        summary.append(out)
+        matched = [r for r in ok if r["paths_match"]]
+        observed = [r for r in ok if r["dual_used"] is not None]
+        dual = [r for r in observed if r["dual_used"]]
+        effective = sum(r["effective_dual"] for r in observed)
+        cases = len({r["iteration"] for r in group})
+        base = dict(resolution=profile, mode=mode, scheduler=scheduler, cases=cases,
+                    damps_deadline_ms=group[0].get("damps_deadline_ms"),
+                    cadamps_budget=group[0].get("cadamps_budget"),
+                    rmnet_price=group[0].get("rmnet_price"), usb_price=group[0].get("usb_price"),
+                    attempts=len(group), failed_attempts=sum(r["status"] == "failed" for r in group),
+                    successful=len(ok), cases_without_success=cases-len(ok),
+                    paths_matched=len(matched), incomplete_paths=sum(not r["paths_complete"] for r in ok),
+                    never_active_together=sum(r["active_together"] is False for r in ok),
+                    clock_and_paths_valid=sum(r["clock_valid"] for r in matched),
+                    dual_observed=len(observed), dual_used=len(dual), effective_dual=effective,
+                    dual_ratio=len(dual)/len(observed) if observed else None,
+                    effective_dual_ratio=effective/len(observed) if observed else None)
+        summary.append(aggregate(base, ok))
+        if mode == "agg":
+            dual_summary.append(aggregate(base, dual))
     write_csv(root/"summary.csv", summary)
+    if dual_summary:
+        write_csv(root/"summary_dual.csv", dual_summary)
 
 
 def save_json(path, data):
@@ -358,7 +469,10 @@ def batch(a, cases, remotes, dirs, root):
             cmds = commands(a, case, token)
             save_json(folder/"commands.json", dict(commands=cmds, remote_prefix=token))
             print(f"[{index}/{len(cases)}] {name}", flush=True)
-            row = dict(**case, attempt=attempt, folder=name, status="failed", error="")
+            row = dict(**case, attempt=attempt, folder=name, status="failed", error="",
+                       cadamps_budget=a.cadamps_budget if case["scheduler"] == "cadamps" else None,
+                       rmnet_price=a.prices.get("rmnet_data0"), usb_price=a.prices.get("usb0"),
+                       damps_deadline_ms=a.damps_deadline_ms if case["scheduler"] in DEADLINE_SCHEDULERS else None)
             try:
                 transfer(a, remotes, dirs, token, cmds, folder)
                 row.update(measure(a, case, folder))
@@ -380,9 +494,9 @@ def batch(a, cases, remotes, dirs, root):
         else:
             failed += 1
     matched = sum(r.get("paths_match", False) for r in rows)
-    synced = sum(bool(r.get("paths_match") and r.get("clock_valid")) for r in rows)
+    synced = sum(bool(r.get("clock_valid")) for r in rows)
     print(f"cases={len(cases)} failed={failed} attempts={len(rows)} "
-          f"paths_matched={matched} clock_and_paths_valid={synced} output={root}")
+          f"paths_matched={matched} clock_valid={synced} output={root}")
     return int(failed > 0)
 
 
@@ -390,6 +504,8 @@ def main(argv=None):
     a = parse_args(argv)
     cases = list(plan(a))
     print(f"POST 30fps: {len(cases)} cases, {len(cases)*a.duration}s media before retries")
+    if "cadamps" in a.schedulers and "agg" in a.modes:
+        print(f"CaDaMPS: deadline={a.damps_deadline_ms}ms budget={a.cadamps_budget} prices={a.prices}")
     if not a.run and not a.check:
         for i, case in enumerate(cases, 1):
             print(i, case)

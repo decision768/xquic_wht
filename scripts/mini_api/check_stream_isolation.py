@@ -67,7 +67,9 @@ def main() -> int:
         (
             "file transfer rejects an active stream",
             "api",
-            r"netins_udp_transfer\s*\(.*?client->active_stream\s*!=\s*NULL",
+            r"netins_udp_transfer_file\s*\((?:(?!\n\}).)*?"
+            r"client->active_stream\s*!=\s*NULL\s*\)\s*\{\s*"
+            r"return netins_udp_set_error\(client,\s*EBUSY",
         ),
         (
             "file serving rejects an active stream",
@@ -77,8 +79,17 @@ def main() -> int:
         (
             "file transfer rejects every stream-mode connection",
             "api",
-            r"netins_udp_transfer\s*\(.*?"
-            r"client->backend_config\.stream_mode.*?EOPNOTSUPP",
+            r"netins_udp_transfer_file\s*\((?:(?!\n\}).)*?"
+            r"client->backend_config\.stream_mode\s*\)\s*\{\s*"
+            r"return netins_udp_set_error\(client,\s*EOPNOTSUPP",
+        ),
+        (
+            "both client file entry points delegate to the guarded helper",
+            "api",
+            r"netins_udp_transfer\s*\((?:(?!\n\}).)*?"
+            r"return netins_udp_transfer_file\(client, task, result, NULL\);.*?"
+            r"netins_udp_transfer_get_task\s*\((?:(?!\n\}).)*?"
+            r"return netins_udp_transfer_file\(client, task, result, task_id\);",
         ),
         (
             "file serving rejects every stream-mode connection",

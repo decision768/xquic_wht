@@ -42,14 +42,66 @@ class Benchmark(unittest.TestCase):
         a = bench.parse_args(["--iterations", "2", "--resolutions", *bench.PROFILES,
                               "--modes", "rmnet", "agg", "usb", "--schedulers", *bench.SCHEDULERS])
         cases = list(bench.plan(a))
-        self.assertEqual(len(cases), 36)
-        self.assertEqual(cases[19]["scheduler"], "original_minrtt")
+        per_round = len(bench.PROFILES) * (len(bench.SCHEDULERS) + 2)
+        self.assertEqual(len(cases), 2 * per_round)
+        self.assertEqual(cases[per_round+1]["scheduler"], "original_minrtt")
+        self.assertEqual(sum(c["scheduler"] == "damps" for c in cases), 6)
         for case in cases:
             cmds = bench.commands(a, case, "video-id")
             self.assertEqual(cmds["client"].count("--interface"), 2 if case["mode"]=="agg" else 1)
             self.assertIn("--port 18470", cmds["server"])
             self.assertIn("--timeout-ms 300000", cmds["server"])
             self.assertIn("--loop", cmds["client"])
+            self.assertEqual("--damps-deadline-ms 50" in cmds["client"], case["scheduler"] in bench.DEADLINE_SCHEDULERS)
+            self.assertIn("--max-backlog-ms 500", cmds["client"])
+
+    def test_cadamps(self):
+        a = bench.parse_args(["--schedulers", "cadamps", "damps", "--price", "usb0=0.2",
+                              "--price", "rmnet_data0=2", "--cadamps-budget", "4"])
+        ca, d = list(bench.plan(a))
+        cmd = bench.commands(a, ca, "test")["client"]
+        self.assertIn("--price rmnet_data0=2.0 --price usb0=0.2", cmd)
+        self.assertIn("--cadamps-budget 4.0", cmd)
+        self.assertNotIn("--price", bench.commands(a, d, "test")["client"])
+        self.assertEqual(bench.parse_args(["--schedulers", "cadamps"]).prices,
+                         {"rmnet_data0": 1, "usb0": 3})
+        with patch.object(bench, "checked") as check:
+            bench.preflight(a, {"client": MagicMock()}, self.dirs)
+            self.assertIn("--cadamps-budget", check.call_args.args[2])
+        log = ("[cadamps] deadline_ms=50 batches=4 scheduled=20 fallback=2 sampled=18 estimated_on_time=16 "
+               "price0=2 price1=0.2 budget=4 deferred=2 over_budget=1 slot_cost=15.2 excess=0.2 unmapped=0")
+        self.assertEqual(bench.cadamps_diagnostics(log, a)["cadamps_deferred"], 2)
+        for bad in ("", log.replace("price0=2", "price0=3"), log.replace("budget=4", "budget=3"),
+                    log.replace("unmapped=0", "unmapped=1"), log.replace("cadamps", "damps")):
+            with self.assertRaises(ValueError):
+                bench.cadamps_diagnostics(bad, a)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for args in (["--price", "usb0=1"], ["--cadamps-budget", "0"],
+                         ["--cadamps-budget", "nan"], ["--price", "usb0=3", "--price", "other=1"]):
+                with self.assertRaises(SystemExit):
+                    bench.parse_args(["--schedulers", "cadamps", *args])
+
+    def test_damps(self):
+        a = bench.parse_args(["--schedulers", "damps", "ecf", "--damps-deadline-ms", "35"])
+        damps, ecf = list(bench.plan(a))
+        self.assertIn("--damps-deadline-ms 35", bench.commands(a, damps, "test")["client"])
+        self.assertNotIn("damps", bench.commands(a, ecf, "test")["client"])
+        with patch.object(bench, "checked") as check:
+            bench.preflight(a, {"client": MagicMock()}, self.dirs)
+            self.assertIn("--damps-deadline-ms", check.call_args.args[2])
+        invalid = dict(client=dict(scheduler="damps", resolution="1080p", damps_deadline_ms=50),
+                       network={}, playback={})
+        with patch.object(bench.video_metrics, "write_metrics", return_value=(invalid, 0)):
+            with self.assertRaisesRegex(ValueError, "planned settings"):
+                bench.measure(a, damps, self.root)
+
+    def test_damps_transport_confirmation(self):
+        log = "[damps] deadline_ms=35 batches=4 scheduled=20 fallback=2 sampled=18 estimated_on_time=16"
+        self.assertEqual(bench.damps_diagnostics(log, 35)["damps_fallback"], 2)
+        for stale in ("", log + "\n" + log, log.replace("=35", "=50"),
+                      log.replace("scheduled=20", "scheduled=0")):
+            with self.assertRaises(ValueError):
+                bench.damps_diagnostics(stale, 35)
 
     def test_preview_and_validation(self):
         with patch.object(bench, "remote_for") as connect, contextlib.redirect_stdout(io.StringIO()):
@@ -58,7 +110,9 @@ class Benchmark(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             for args in (["--quic-port", "0"], ["--buffer-ms", "3100"],
                          ["--schedulers", "ecf", "ecf"], ["--price", "usb0=nan"],
-                         ["--duration", "0"], ["--run", "--check"]):
+                         ["--damps-deadline-ms", "0"], ["--damps-deadline-ms", "10001"],
+                         ["--duration", "0"], ["--max-backlog-ms", "0"],
+                         ["--effective-share-pct", "nan"], ["--run", "--check"]):
                 with self.assertRaises(SystemExit):
                     bench.parse_args(args)
 
@@ -119,11 +173,13 @@ class Benchmark(unittest.TestCase):
     def test_retry_and_grouping(self):
         self.a.retries = 1
         p = dict(buffer_ms=500, resume_ms=200, stall_threshold_ms=100, max_buffer_ms=3000,
+                 decodable_fps=30, dependency_lost=0, keyframe_loss_ratio=0,
+                 mean_keyframe_recovery_us=None, awaiting_keyframe=0,
                  missing_ratio=0, effective_fps=30, startup_us=466666, stalls=0, stall_ratio=0)
         n = dict(complete=True, source_mbps=20, receive_mbps=20, retrans_bytes=1,
                  reinjected_bytes=0, wire_bytes=2000, estimated_cost=None,
-                 paths=[dict(interface="rmnet_data0", share_pct=20), dict(interface="usb0", share_pct=80)])
-        m = dict(client=dict(planned=30, resolution="1080p", scheduler="adaptive", dropped=0),
+                 paths=[dict(interface="rmnet_data0", stream_packet_bytes=20), dict(interface="usb0", stream_packet_bytes=80)])
+        m = dict(client=dict(planned=30, max_backlog_ms=500, expired=0, inflight_peak=3, resolution="1080p", scheduler="adaptive", dropped=0),
                  playback=p, network=n, latency=dict(delivery_us=None), delivery_deadlines_ms=None,
                  clock=dict(valid=False, reasons=["unsynchronized"]),
                  resources={role: dict(cpu_pct=10) for role in self.remotes})
@@ -143,6 +199,40 @@ class Benchmark(unittest.TestCase):
         self.assertEqual(row["clock_and_paths_valid"], "0")
         tokens = {json.loads(f.read_text())["remote_prefix"] for f in self.root.glob("*/commands.json")}
         self.assertEqual(len(tokens), 2)
+
+    def test_raw_bytes_and_effective_threshold(self):
+        n = dict(complete=True, active_interface_sets=[["usb0", "rmnet_data0"]],
+                 paths=[dict(interface="rmnet_data0", stream_packet_bytes=3000000000),
+                        dict(interface="usb0", stream_packet_bytes=1200)])
+        result = bench.classify_paths(n, "agg", 1)
+        self.assertEqual(result["usb_pct"], 0)
+        self.assertTrue(result["dual_used"])
+        self.assertFalse(result["effective_dual"])
+        n["paths"].append(dict(interface="usb0", stream_packet_bytes=50000000))
+        self.assertTrue(bench.classify_paths(n, "agg", 1)["effective_dual"])
+        n["complete"] = False
+        self.assertIsNone(bench.classify_paths(n, "agg", 1)["dual_used"])
+
+    def test_all_successes_and_dual_only(self):
+        from collections import defaultdict
+        rows = []
+        for i, (delay, used) in enumerate([(40000, True), (200000, False), (None, None)]):
+            rows.append(defaultdict(lambda: None, iteration=i+1, resolution="1080p", mode="agg",
+                        scheduler="ecf", status="ok", delivery_p95_us=delay, clock_valid=delay is not None,
+                        paths_match=bool(used), active_together=True, paths_complete=used is not None,
+                        dual_used=used, effective_dual=used, effective_fps=30-i, awaiting_keyframe=0))
+        bench.summaries(self.root, rows)
+        def read(name):
+            with (self.root/name).open(encoding="utf-8-sig") as f:
+                row, = csv.DictReader(f)
+            return row
+        all_cases, dual = read("summary.csv"), read("summary_dual.csv")
+        self.assertEqual(all_cases["mean_delivery_p95_us"], "120000")
+        self.assertEqual(all_cases["mean_effective_fps"], "29")
+        self.assertEqual(all_cases["dual_ratio"], "0.5")
+        self.assertEqual(all_cases["incomplete_paths"], "1")
+        self.assertEqual(dual["mean_delivery_p95_us"], "40000")
+        self.assertEqual(dual["included"], "1")
 
     def test_watchdog_locally(self):
         bash = os.getenv("VIDEO_TEST_BASH") or (shutil.which("bash") if os.name != "nt" else None)

@@ -396,6 +396,7 @@ struct xqc_connection_s {
     void                           *scheduler;
     struct xqc_arrival_s           *arrival;
     uint64_t                        arrival_next_packet_uid;
+    xqc_usec_t                      cadamps_wakeup;
     xqc_observer_t                 *observer;
 
     const

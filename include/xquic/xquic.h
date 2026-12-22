@@ -895,6 +895,7 @@ typedef struct xqc_scheduler_params_u {
     uint32_t    pto_cnt_thr;
     uint8_t     mp_diag_enabled;
     uint32_t    mp_diag_interval_ms;
+    uint32_t    damps_deadline_ms;  /* 0 selects 50 ms for DaMPS. */
     /* 0: legacy threshold-based warmup; >0: fixed duration from WARMUP entry. */
     uint64_t    adaptive_warmup_us;
 } xqc_scheduler_params_t;

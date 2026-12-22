@@ -134,6 +134,8 @@ typedef struct xqc_mini_cli_quic_config_s {
     int         mp_diag;
     uint32_t    mp_diag_interval_ms;
     uint64_t    adaptive_warmup_us;
+    uint32_t    damps_deadline_ms;
+    double      cadamps_price[2], cadamps_budget;
 
     /* congestion control */
     CC_TYPE     cc;             // cc algrithm, bbr/cubic

@@ -169,6 +169,68 @@ static void realtime(video_source_t *src, const char *log)
     assert(fclose(r.log) == 0);
 }
 
+typedef struct {
+    uint64_t bytes, delivered, finish[450], ends[450];
+    unsigned count, popped, slow, partial;
+} link_timing_t;
+
+static int pace_write(void *ctx, const unsigned char *p, size_t n, size_t *accepted)
+{
+    link_timing_t *link = ctx;
+    (void)p;
+    if (link->slow && !link->count) clock_value += 110000;
+    if (link->partial && !link->count && !link->bytes) {
+        *accepted = link->bytes = 1;
+        clock_value += 200000;
+        return EAGAIN;
+    }
+    unsigned i = link->count++;
+    assert(i < 450);
+    uint64_t begin = i && link->finish[i-1] > now() ? link->finish[i-1] : now();
+    link->finish[i] = begin + (n*8 + 4)/5; /* Simulated 5 Mbps. */
+    link->ends[i] = link->bytes += n;
+    *accepted = n;
+    return 0;
+}
+
+static int pace_delivery(void *ctx, uint64_t *offset)
+{
+    link_timing_t *link = ctx;
+    while (link->popped < link->count && link->finish[link->popped] <= now())
+        link->delivered = link->ends[link->popped++];
+    *offset = link->delivered;
+    return 0;
+}
+
+static void timing_cases(video_source_t *src)
+{
+    FILE *log = tmpfile();
+    assert(log);
+    link_timing_t link = {.slow=1};
+    video_io_t io = {&link, now, wall, wait_until, pace_write, no_sample};
+    video_run_t r = {.planned=5, .capacity=1, .timeout_ms=500, .log=log};
+    assert(!video_send(src, &r, &io));
+    assert(r.sent == 2 && r.dropped == 3 && !r.expired);
+    link = (link_timing_t){.partial=1};
+    r = (video_run_t){.planned=8, .capacity=30, .timeout_ms=500, .log=log,
+                      .backlog_ms=100, .delivery=pace_delivery};
+    assert(!video_send(src, &r, &io));
+    assert(r.sent > 0 && r.expired > 0 && r.accepted == link.bytes);
+    assert(r.accepted == r.payload_bytes + r.sent * VIDEO_HEADER);
+    link = (link_timing_t){0};
+    r = (video_run_t){.planned=450, .capacity=30, .timeout_ms=500, .log=log,
+                      .backlog_ms=500, .delivery=pace_delivery};
+    assert(!video_send(src, &r, &io));
+    assert(link.count > 0);
+    uint64_t finish = link.finish[link.count-1];
+    uint64_t tail = finish > now() ? finish - now() : 0;
+    printf("5 Mbps: sent=%u expired=%u peak=%u drain=%llu us\n",
+           r.sent, r.expired, r.inflight_peak, (unsigned long long)tail);
+    assert(r.sent + r.expired == 450 && r.sent > 15 && r.expired > 0);
+    assert(r.inflight_peak <= 15 && tail < 5000000);
+    fclose(log);
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : "output/video";
@@ -177,6 +239,7 @@ int main(int argc, char **argv)
     assert(video_source_open(&source, dir, "../bad") == EINVAL);
     for (unsigned i = 0; i < 3; ++i) {
         assert(video_source_open(&source, dir, profiles[i]) == 0);
+        if (i == 0) timing_cases(&source);
         exercise(&source, VIDEO_FRAMES * 3, 0, 0);
         exercise(&source, VIDEO_FPS, 210, 0);
         exercise(&source, VIDEO_FPS, 600, ETIMEDOUT);

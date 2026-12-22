@@ -442,6 +442,7 @@ mini_backend_server_apply_config(xqc_mini_svr_args_t *args,
     }
     args->observer_config = config->observer;
     args->quic_cfg.adaptive_warmup_us = config->adaptive_warmup_us;
+    args->quic_cfg.damps_deadline_ms = config->damps_deadline_ms;
     if (xqc_ca_config_valid(&config->ca_config)) {
         args->quic_cfg.ca_config = config->ca_config;
     }

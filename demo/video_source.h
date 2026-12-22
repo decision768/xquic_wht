@@ -25,6 +25,8 @@ typedef struct {
 typedef struct {
     uint32_t planned, capacity, timeout_ms;
     uint32_t generated, sent, dropped, peak;
+    uint32_t backlog_ms, expired, inflight_peak;
+    int (*delivery)(void *ctx, uint64_t *ordered_bytes);
     uint64_t payload_bytes, accepted, retries, origin_us;
     FILE *log;
 } video_run_t;

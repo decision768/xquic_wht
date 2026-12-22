@@ -2020,6 +2020,9 @@ xqc_conn_schedule_packets(xqc_connection_t *conn,  xqc_list_head_t *head,
     reset_rpr_timer = 0;
     unsigned arrival_scanned = 0;
     int arrival_normal = send_type == XQC_SEND_TYPE_NORMAL;
+    if (arrival_normal) {
+        conn->cadamps_wakeup = 0;
+    }
     pos = arrival_normal ? xqc_arrival_scan_start(conn, head, now) : head->next;
     for (; pos != head; pos = arrival_normal ? xqc_arrival_scan_next(conn, head, pos, next) : next) {
         if (arrival_normal && xqc_arrival_scan_cut(conn, head, pos, arrival_scanned++, now)) { break; }
@@ -4349,6 +4352,9 @@ xqc_conn_next_wakeup_time(xqc_connection_t *conn)
         }
     }
 
+    if (conn->cadamps_wakeup) {
+        min_time = xqc_min(min_time, conn->cadamps_wakeup);
+    }
     wakeup_time = min_time == XQC_MAX_UINT64_VALUE ? 0 : min_time;
 
     xqc_log(conn->log, XQC_LOG_DEBUG, "|wakeup_time:%ui|", wakeup_time);
