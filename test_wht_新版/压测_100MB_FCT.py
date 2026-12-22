@@ -2468,8 +2468,8 @@ def start_server_quiet(
                 )
                 if match is not None:
                     actual_scheduler = match.group(1)
+                    expected_mode = arrival_benchmark.server_mode(args, scheduler)
                     if scheduler in arrival_benchmark.ARRIVAL_SCHEDULERS:
-                        expected_mode = arrival_benchmark.server_mode(args, scheduler)
                         if f"adaptive_arrival scheduler=adaptive-q2 mode={expected_mode} " not in startup.output:
                             raise RuntimeError("adaptive-q2 mode was not confirmed in server startup")
                     if actual_scheduler != arrival_benchmark.resolved_scheduler(scheduler):
@@ -2483,13 +2483,17 @@ def start_server_quiet(
                         if actual_warmup is None or int(actual_warmup.group(1)) != expected_warmup:
                             raise RuntimeError(f"服务端预热参数未确认或不匹配：计划={expected_warmup} us；拒绝开始传输")
                         args._server_warmup_confirmed_us = int(actual_warmup.group(1))
-                    args._arrival_server_build = {}
-                    if scheduler in arrival_benchmark.ARRIVAL_SCHEDULERS:
+                    verify_sweep_build = getattr(args, "_q1_parameter_sweep", False)
+                    if scheduler in arrival_benchmark.ARRIVAL_SCHEDULERS or verify_sweep_build:
                         source = re.search(r"^source_build_id=(\S+)$", startup.output, re.MULTILINE)
                         digest = server.run(f"sha256sum -- /proc/{pid}/exe", timeout_s=5)
                         tokens = digest.output.split()
-                        if not source or digest.exit_code or digest.timed_out or digest.truncated or not tokens or len(tokens[0]) != 64:
-                            raise RuntimeError("Cannot confirm adaptive-q2 source/build identity")
+                        if not source or digest.exit_code or digest.timed_out or digest.truncated or not tokens or not re.fullmatch(r"[0-9a-f]{64}", tokens[0]):
+                            raise RuntimeError("无法确认服务端可执行文件的构建标识")
+                        if verify_sweep_build:
+                            if tokens[0] != getattr(args, "_q1_server_digest", tokens[0]):
+                                raise RuntimeError("本次 Q1 对比的服务端可执行文件已变更")
+                            args._q1_server_digest = tokens[0]
                         args._arrival_server_build = dict(source_build_id=source.group(1), binary_sha256=tokens[0],
                             adaptive_arrival_mode=expected_mode, resolved_scheduler=actual_scheduler, scheduler_variant=scheduler)
                         if scheduler == arrival_benchmark.Q1_SCHEDULER:
@@ -3369,7 +3373,13 @@ def write_gx_final_summary(
                     and record["direction"] == direction
                 ]
                 successful = [record for record in mode_records if record["success"]]
-                rated = [record for record in successful if record["mbps"] is not None]
+                rated = [record for record in successful
+                         if record["mbps"] is not None and record.get("performance_eligible", True)]
+                fct_records = [
+                    dict(record, get_fct_status="q1_config_unverified", get_valid_file_count=0)
+                    if not record.get("performance_eligible", True) else record
+                    for record in mode_records
+                ]
                 rates = [float(record["mbps"]) for record in rated]
                 board = aggregate_board_run_dicts(
                     [record["board_resource"] for record in successful]
@@ -3405,7 +3415,7 @@ def write_gx_final_summary(
                         "average_mbps": statistics.mean(rates) if rates else "",
                         **board,
                         **server,
-                        **(summarize_get_fct(mode_records) if direction == "get" else {}),
+                        **(summarize_get_fct(fct_records) if direction == "get" else {}),
                     }
                 )
     return path
@@ -3855,9 +3865,10 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
     records: List[Dict[str, object]] = []
     started_cases = set()
     last_block = None
-    current_server_scheduler: Optional[str] = None
-    current_server_warmup: Optional[str] = None
+    current_server_key = None
     requested_warmup = getattr(args, "adaptive_warmup_seconds", None)
+    requested_q1_us = getattr(args, "adaptive_q1_us", None)
+    args._arrival_server_build = {}
     remote_activity_started = False
     interrupted = False
     fatal_error = ""
@@ -3932,6 +3943,13 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
             args.adaptive_warmup_seconds = getattr(case, "adaptive_warmup_seconds", None) or requested_warmup
             server_warmup = warmup_observability.configuration(
                 args, arrival_benchmark.resolved_scheduler(case.server_scheduler))["adaptive_warmup_seconds"]
+            case_q1_us = getattr(case, "q1_queue_us", None)
+            if case.server_scheduler == arrival_benchmark.Q1_SCHEDULER:
+                effective_q1_us = (arrival_benchmark.configuration(args)["q1_queue_us"]
+                                   if case_q1_us is None else case_q1_us)
+            else:
+                effective_q1_us = 0
+            server_key = (case.server_scheduler, server_warmup, effective_q1_us)
             round_index, direction, mode = case.round, case.direction, case.mode
             if direction == "get":
                 _, get_expected_size, get_expected_sha = get_sources[case.remote_path]
@@ -3968,7 +3986,7 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                              display_scheduler)
             if new_block and last_block is not None and args.algorithm_cooldown_s > 0:
                 time_limit.sleep(args.algorithm_cooldown_s)
-            if server_started and (current_server_scheduler, current_server_warmup) != (case.server_scheduler, server_warmup):
+            if server_started and current_server_key != server_key:
                 if not stop_server(server, server_pid, args.server_executable, remote_pidfile, session):
                     raise RuntimeError("无法确认原服务端已停止，拒绝切换算法或开始传输")
                 arrival_benchmark.collect(server, remote_state_dir, log_root,
@@ -3978,6 +3996,7 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                 server_started = False
                 server_pid = None
                 server_stop_confirmed = True
+                args._arrival_server_build = {}
             if not server_started:
                 max_connections = len(plan) * (args.retries + 1) + 8
                 server_stop_confirmed = False
@@ -3986,11 +4005,18 @@ def gx_main(argv: Optional[Sequence[str]] = None) -> int:
                 # it as potentially running before dispatch so final cleanup
                 # retains its ownership file when startup cannot be confirmed.
                 server_started = True
-                server_pid = start_server_quiet(
-                    server, args, max_connections, remote_pidfile, session,
-                    scheduler=case.server_scheduler)
-                current_server_scheduler = case.server_scheduler
-                current_server_warmup = server_warmup
+                if effective_q1_us:
+                    args._arrival_server_build = {"expected_q1_queue_us": effective_q1_us}
+                if case_q1_us is not None:
+                    args.adaptive_q1_us = effective_q1_us or None
+                try:
+                    server_pid = start_server_quiet(
+                        server, args, max_connections, remote_pidfile, session,
+                        scheduler=case.server_scheduler)
+                finally:
+                    if case_q1_us is not None:
+                        args.adaptive_q1_us = requested_q1_us
+                current_server_key = server_key
                 append_json_record(log_root / "server_starts.jsonl", {
                     **case_metadata(case, session), "server_pid": server_pid,
                     **getattr(args, "_arrival_server_build", {}),

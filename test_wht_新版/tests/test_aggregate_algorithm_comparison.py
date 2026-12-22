@@ -32,6 +32,7 @@ def load(name, path):
 
 entry = load("aggregate_algorithm_comparison_tests", SOURCE)
 core = entry.engine
+q1_entry = load("q1_algorithm_comparison_tests", SCRIPT_DIR / "Q1压测脚本.py")
 LABELS = {"adaptive-900ms", "adaptive-q1", "ecf", "adaptive-q2"}
 
 
@@ -428,6 +429,190 @@ class AggregateAlgorithmComparison(unittest.TestCase):
         args = old.parse_args(["--iterations", "1"])
         self.assertIn("adaptive-q2", args.schedulers)
         self.assertNotEqual(args.order, ["agg", "rmnet", "usb"])
+
+
+class Q1QueueSweepTests(unittest.TestCase):
+    def setUp(self):
+        hours = patch.object(q1_entry, "RUN_HOURS", 2.5)
+        hours.start()
+        self.addCleanup(hours.stop)
+
+    def test_dry_run_records_five_profiles_and_three_queue_values(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), \
+                patch.object(q1_entry.engine, "connect_ssh_with_optional_prompt") as connect:
+            self.assertEqual(q1_entry.main(["--q1-ms", "5,10,20", "--adaptive-arrival-mode", "enforce",
+                                            "--dry-run", "--output-root", tmp]), 0)
+            connect.assert_not_called()
+            root = next(Path(tmp).iterdir())
+            plan = read_csv(root / "test_plan.csv")
+            expected = {"adaptive-900ms": "0", "adaptive-q1-5ms": "5000", "adaptive-q1-10ms": "10000",
+                        "adaptive-q1-20ms": "20000", "ecf": "0"}
+            self.assertEqual({r["profile"]: r["q1_queue_us"] for r in plan[::3]}, expected)
+            self.assertEqual(len(plan), 15)
+            self.assertTrue(all(r["q1_queue_us"] == "0" for r in plan if r["mode"] != "agg"))
+            config = json.loads((root / "experiment_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(config["body_bytes_per_round"], 3500 * 1024 * 1024)
+            self.assertEqual(config["transfers_per_round"], 15)
+            self.assertNotIn("q1_queue_us", config["adaptive_arrival"])
+            self.assertEqual(config["adaptive_arrival"]["mode"], "off")
+            self.assertEqual(len(config["algorithm_position_counts"]), 5)
+
+    def test_overrides_and_single_configuration_do_not_repeat_the_same_shuffle_forever(self):
+        def sequences(flags):
+            args = q1_entry.parse_args(["--random-seed", "42", *flags])
+            plan = q1_entry.build_test_plan(args)
+            return plan, next(args._extra_rounds)
+
+        self.assertEqual(len(sequences(["--q1-ms", "3,6"])[0]), 12)
+        with patch.object(q1_entry, "INCLUDE_ADAPTIVE", False), patch.object(q1_entry, "INCLUDE_ECF", False):
+            self.assertEqual(len(sequences(["--q1-ms", "5,10,20"])[0]), 9)
+            first, second = sequences(["--adaptive-q1-us", "10501"])
+            self.assertEqual(len(first), 3)
+            self.assertEqual(second[0].profile, "adaptive-q1-10501us")
+            self.assertEqual(second[0].q1_queue_us, 10501)
+            self.assertEqual(second[0].round, 2)
+            run = sequences(["--q1-ms", "5,10,20"])
+            self.assertEqual(run, sequences(["--q1-ms", "5,10,20"]))
+            self.assertNotEqual([c.profile for c in run[0]], [c.profile for c in run[1]])
+
+    def test_invalid_values_and_conflicting_options_are_rejected(self):
+        for value in ("5,5", "0", "-1", "1.5", "5,", "4294968"):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                q1_entry.parse_args(["--q1-ms", value])
+        with patch.object(q1_entry, "Q1_QUEUE_MS_LIST", [True]), self.assertRaises(SystemExit):
+            q1_entry.parse_args([])
+        with self.assertRaisesRegex(SystemExit, "不能同时指定"):
+            q1_entry.parse_args(["--q1-ms", "5", "--adaptive-q1-us", "10000"])
+
+    def test_adjacent_q1_parameters_restart_server_and_archive_old_parameters(self):
+        qcore = q1_entry.engine
+        launches = []
+        observer = SimpleNamespace(manifest={"cleanup": {"complete": True}},
+            cleanup_temporary=Mock(return_value=True), _cleanup_idle=Mock(return_value=True),
+            release_cleanup_lock=Mock())
+        remote = Mock(run=Mock(return_value=qcore.CommandResult("", 1, 0)))
+
+        def arrange(args):
+            cases = q1_entry.build_test_plan(args)
+            args._extra_rounds = None
+            return sorted((c for c in cases if c.q1_queue_us or c.profile == "ecf"),
+                          key=lambda c: c.q1_queue_us or q1_entry.MAX_Q1_US)
+
+        def start(server, args, *values, scheduler):
+            launches.append(qcore.arrival_benchmark.server_environment(args, scheduler).strip())
+            return len(launches) + 100
+
+        def observe(args, method, *values):
+            if method == "end":
+                return {"status": "OK", "errors": []}
+
+        def create_observer(args, session, root, *remotes):
+            (root / "observability").mkdir()
+            return observer
+
+        patches = dict(SSHRemote=Mock(return_value=remote), create_observer=create_observer,
+                       recover_pending_cleanup=Mock(), connect_ssh_with_optional_prompt=Mock(),
+                       validate_server_scheduler_support=Mock(), board_preflight=Mock(),
+                       server_preflight=Mock(side_effect=lambda srv, root, executable, path, **kw:
+                                             (root + path, kw["expected_bytes"])),
+                       cleanup_board_attempt=Mock(return_value=True), stop_server=Mock(return_value=True),
+                       cleanup_current_session_remote_artifacts=Mock(return_value=True),
+                       observe=observe, start_server_quiet=start, build_test_plan=arrange,
+                       configure_console_logging=Mock(), write_experiment_results=Mock())
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            for k, v in patches.items():
+                stack.enter_context(patch.object(qcore, k, v))
+            collection = stack.enter_context(patch.object(qcore.arrival_benchmark, "collect"))
+            stack.enter_context(patch.object(qcore, "LOG"))
+            self.assertEqual(q1_entry.main(["--cooldown-s", "0", "--output-root", tmp]), 1)
+            self.assertEqual(launches, [f"XQC_ADAPTIVE_Q1_US={value}" for value in (5000, 10000, 20000, 0)])
+            self.assertEqual([call.kwargs["expected_q1"] for call in collection.call_args_list],
+                             [5000, 10000, 20000, None])
+
+    def test_changed_server_binary_is_rejected_before_transfer(self):
+        qcore = q1_entry.engine
+        args = q1_entry.parse_args([])
+        server = Mock(run_time_limit=None)
+        def responses(digest):
+            return [qcore.CommandResult(text, 0, 0) for text in (
+                "__MINI_SERVER_PID__=123",
+                "__MINI_SERVER_READY__",
+                "listening address=0.0.0.0 scheduler=ecf\nsource_build_id=build-id\n",
+                f"{digest}  /proc/123/exe",
+            )]
+        server.run.side_effect = responses("a" * 64) + responses("b" * 64)
+        with patch.object(qcore, "stop_server", return_value=True) as stop, \
+                patch.object(qcore, "observe", return_value=None):
+            qcore.start_server_quiet(server, args, 1, "/tmp/test/server.pid", "test", scheduler="ecf")
+            with self.assertRaisesRegex(RuntimeError, "服务端可执行文件已变更"):
+                qcore.start_server_quiet(server, args, 1, "/tmp/test/server.pid", "test", scheduler="ecf")
+            stop.assert_called_once()
+
+    def test_archive_verification_keeps_zero_distinct_from_missing_and_excludes_wrong_parameters(self):
+        args = q1_entry.parse_args(["--random-seed", "1"])
+        plan = q1_entry.build_test_plan(args)
+        q1 = next(c for c in plan if c.q1_queue_us == 5000)
+        record = {**q1_entry.engine.case_metadata(q1, "session"), "success": True, "attempt_id": "transfer-1",
+                  "attempt": 1, "get_fct_status": "ok", "get_fct_us": 1_000_000, "get_fct_mbps": 100.0,
+                  "filesize": q1.file_bytes, "time_ms": 1000, "mbps": 100.0,
+                  "board_resource": {"resource_status": "DISABLED"},
+                  "server_resource": {"resource_status": "DISABLED"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            arrival = root / "adaptive_arrival"
+            arrival.mkdir()
+            archive = root / "observability"
+            server = archive / "raw" / "server"
+            server.mkdir(parents=True)
+            checkpoint = server / "writer.checkpoint.000000.json"
+            transport = server / "writer.transport.000000.jsonl"
+            summary = arrival / "connection.transport.000000.jsonl"
+            check = dict(expected_queue_us=5000, status="verified", files=[summary.name],
+                         connections=[dict(conn_uid="42", status="verified", transfer_ids=["transfer-1"])])
+            checkpoint.write_text(json.dumps(dict(endpoint="server", attempt_id="transfer-1",
+                conn_uid="observer-uid", task_complete=True, observer_valid=True, transport_seq=7)), encoding="utf-8")
+            end = dict(endpoint="server", attempt_id="transfer-1", conn_uid="observer-uid", sample_kind="end",
+                       sample_seq=7, observer_valid=True, dropped_records=0, overflow_count=0,
+                       selected_bytes_basis="scheduler_packet_size")
+            end.update({key: 0 for key in q1_entry._PICK_BYTE_FIELDS})
+            end.update(primary_selected_bytes=500, best_fallback_selected_bytes=200)
+            transport.write_text(json.dumps(end), encoding="utf-8")
+            (archive / "manifest.json").write_text(json.dumps({"files": {
+                path.name: {"endpoint": "server", "local_path": path.relative_to(archive).as_posix()}
+                for path in (checkpoint, transport)}}), encoding="utf-8")
+            arrival_manifest = arrival / "manifest.json"
+            def write_check():
+                arrival_manifest.write_text(json.dumps({"q1_config_checks": [check],
+                    "files": {summary.name: {"local_path": summary.name}}}), encoding="utf-8")
+
+            counters = dict(event="summary", conn_uid=42, mechanism_complete=True, lifecycle_dropped=0,
+                            q1_bypasses=1, q1_top_up_count=0, q1_top_up_bytes=0)
+            write_check()
+            for changes, expected in (({}, "VERIFIED"), ({"q1_top_up_count": 2, "q1_top_up_bytes": 140}, "VERIFIED"),
+                                      ({"q1_top_up_bytes": 300}, "COUNTER_MISMATCH"),
+                                      ({"q1_top_up_bytes": None}, "INCOMPLETE_SUMMARY")):
+                summary.write_text(json.dumps(dict(counters, **changes)), encoding="utf-8")
+                stats = q1_entry._q1_archive_results(root, plan, {q1.case_id: record})[q1.case_id]
+                self.assertEqual(stats["q1_top_up_status"], expected)
+                if expected == "VERIFIED":
+                    self.assertEqual(stats["q1_top_up_ratio_pct"], 20 if changes else 0)
+                elif expected == "COUNTER_MISMATCH":
+                    self.assertEqual(stats["q1_other_fallback_bytes"], -100)
+            summary.write_text(json.dumps(dict(counters, q1_top_up_count=2, q1_top_up_bytes=140)), encoding="utf-8")
+            q1_entry.write_experiment_results(root, "session", args, plan, [record], {q1.case_id})
+            profile = next(r for r in read_csv(root / "algorithm_summary.csv") if r["profile"] == q1.profile)
+            self.assertEqual((profile["q1_top_up_count"], profile["q1_top_up_ratio_with_bypass_pct"]),
+                             ("2", "20.0"))
+            check["expected_queue_us"] = 10000
+            write_check()
+            q1_entry.write_experiment_results(root, "session", args, plan, [record], {q1.case_id})
+            rows = read_csv(root / "aggregate_single_link_comparison.csv")
+            row = next(r for r in rows if r["aggregate_case_id"] == q1.case_id)
+            self.assertEqual((row["aggregate_status"], row["q1_config_status"], row["aggregate_mbps"]),
+                             ("SUCCESS", "CONFLICT", ""))
+            profile = next(r for r in read_csv(root / "algorithm_summary.csv") if r["profile"] == q1.profile)
+            self.assertEqual((profile["successful"], profile["get_fct_valid_count"], profile["average_mbps"]),
+                             ("1", "0", ""))
 
 
 if __name__ == "__main__":

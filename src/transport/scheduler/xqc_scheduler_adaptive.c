@@ -1124,6 +1124,7 @@ xqc_adaptive_pick_bulk(xqc_adaptive_scheduler_t *adaptive,
             && !(xqc_adaptive_q1_allow(conn, primary->path, packet_size) & XQC_Q1_ALLOW))
         {
             if (secondary->can_send && (secondary_allow & XQC_Q1_TOP_UP)) {
+                xqc_adaptive_q1_record_top_up(conn, packet_size);
                 *pick_reason = XQC_ADAPTIVE_PICK_BEST_FALLBACK;
                 return secondary;
             }

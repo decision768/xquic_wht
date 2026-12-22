@@ -55,6 +55,7 @@ struct xqc_arrival_s {
     uint64_t priority_recovery, priority_path, priority_queue, priority_retrans, priority_probe;
     uint32_t q1_us;
     uint64_t q1_uid, q1_since, q1_due, q1_pauses, q1_pause_us, q1_bypasses, q1_wakeups;
+    uint64_t q1_top_up_count, q1_top_up_bytes;
     uint64_t q1_paths[2];
     unsigned q1_progress;
     int q1_paused, q1_top_up;
@@ -199,13 +200,15 @@ static void summary(xqc_arrival_t *a)
       "\"priority_recovery\":%"PRIu64",\"priority_path\":%"PRIu64",\"priority_queue\":%"PRIu64","
       "\"priority_retrans\":%"PRIu64",\"priority_probe\":%"PRIu64","
       "\"q1_pauses\":%"PRIu64",\"q1_pause_us\":%"PRIu64",\"q1_bypasses\":%"PRIu64",\"q1_wakeups\":%"PRIu64","
+      "\"q1_top_up_count\":%"PRIu64",\"q1_top_up_bytes\":%"PRIu64","
       "\"lifecycle_dropped\":%"PRIu64",\"send_counter_stage\":\"path_queue_handoff\",\"mechanism_complete\":%s}",a->conn_uid,a->eligible,a->pairs,inv,a->would_wait,a->shadow_wait,
       a->episodes,a->wait_us,a->max_wait,a->recovered,a->legacy,a->exhausted,a->invalidated,a->peak,a->skips,
       a->progress,a->scan_hits,a->timer_wakes,a->ack_wakes,a->lateness,a->calls,a->events,a->cpu_us,
       a->sampled_out,a->dropped,a->priority_recovery,a->priority_path,a->priority_queue,
       a->priority_retrans,a->priority_probe,a->q1_pauses,
       a->q1_pause_us+(a->q1_uid ? xqc_monotonic_timestamp()-a->q1_since : 0),
-      a->q1_bypasses,a->q1_wakeups,a->lifecycle_dropped,a->lifecycle_dropped?"false":"true"); emit(a,b,1);
+      a->q1_bypasses,a->q1_wakeups,a->q1_top_up_count,a->q1_top_up_bytes,
+      a->lifecycle_dropped,a->lifecycle_dropped?"false":"true"); emit(a,b,1);
 }
 void xqc_arrival_conn_close(xqc_connection_t *c)
 {
@@ -361,6 +364,15 @@ xqc_adaptive_q1_allow(xqc_connection_t *c, xqc_path_ctx_t *path, uint64_t size)
     unsigned allow = q1_path_allow(c->arrival, path, size);
     c->arrival->q1_bypasses += (allow & XQC_Q1_UNAVAILABLE) != 0;
     return allow;
+}
+
+void
+xqc_adaptive_q1_record_top_up(xqc_connection_t *c, uint64_t packet_size)
+{
+    if (c && c->arrival && c->arrival->q1_us) {
+        c->arrival->q1_top_up_count++;
+        c->arrival->q1_top_up_bytes += packet_size;
+    }
 }
 
 static void
