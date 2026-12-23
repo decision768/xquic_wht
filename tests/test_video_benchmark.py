@@ -42,8 +42,9 @@ class Benchmark(unittest.TestCase):
         a = bench.parse_args(["--iterations", "2", "--resolutions", *bench.PROFILES,
                               "--modes", "rmnet", "agg", "usb", "--schedulers", *bench.SCHEDULERS])
         cases = list(bench.plan(a))
-        per_round = len(bench.PROFILES) * (len(bench.SCHEDULERS) + 2)
-        self.assertEqual(len(cases), 2 * per_round)
+        per_round = len(bench.SCHEDULERS) + 2
+        self.assertEqual([(c["resolution"], c["iteration"]) for c in cases],
+                         [(p, i) for p in bench.PROFILES for i in (1, 2) for _ in range(per_round)])
         self.assertEqual(cases[per_round+1]["scheduler"], "original_minrtt")
         self.assertEqual(sum(c["scheduler"] == "damps" for c in cases), 6)
         for case in cases:
@@ -54,6 +55,19 @@ class Benchmark(unittest.TestCase):
             self.assertIn("--loop", cmds["client"])
             self.assertEqual("--damps-deadline-ms 50" in cmds["client"], case["scheduler"] in bench.DEADLINE_SCHEDULERS)
             self.assertIn("--max-backlog-ms 500", cmds["client"])
+
+    def test_resolution_shortcut(self):
+        for profiles in (["1080p"], ["2k", "4k"], ["4k", "2k"]):
+            a = bench.parse_args([*profiles, "--iterations", "2"])
+            sched = list(bench.SCHEDULERS)
+            expected = [(p, s) for p in profiles for s in sched + sched[1:] + sched[:1]]
+            self.assertEqual([(c["resolution"], c["scheduler"]) for c in bench.plan(a)], expected)
+        self.assertEqual(bench.parse_args(["--resolutions", "2k"]).schedulers, ["adaptive"])
+        self.assertEqual(bench.parse_args(["2K", "--schedulers", "ecf"]).schedulers, ["ecf"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            for args in (["2k", "2K"], ["720p"], ["4k", "--resolutions", "2k"]):
+                with self.assertRaises(SystemExit):
+                    bench.parse_args(args)
 
     def test_cadamps(self):
         a = bench.parse_args(["--schedulers", "cadamps", "damps", "--price", "usb0=0.2",

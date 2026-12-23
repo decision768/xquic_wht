@@ -48,8 +48,11 @@ def parse_args(argv=None):
     p.add_argument("--quic-port", type=int, default=18470)
     p.add_argument("--server-bind", type=ipaddress.IPv4Address, default="0.0.0.0")
     p.add_argument("--video-dir", default="./video")
-    p.add_argument("--resolutions", nargs="+", choices=PROFILES, default=["1080p"])
-    p.add_argument("--schedulers", nargs="+", choices=SCHEDULERS, default=["adaptive"])
+    p.add_argument("profiles", nargs="*", type=str.lower, metavar="PROFILE",
+                   help="1080p, 2k or 4k in run order (shortcut defaults to all schedulers)")
+    p.add_argument("--resolutions", nargs="+", type=str.lower, choices=PROFILES,
+                   help="finish all iterations of each resolution in the supplied order")
+    p.add_argument("--schedulers", nargs="+", choices=SCHEDULERS)
     p.add_argument("--modes", nargs="+", choices=stream.MODE_INTERFACES, default=["agg"])
     p.add_argument("--output", type=Path, help="new local result directory")
     p.add_argument("--cadamps-budget", type=float, default=10.0,
@@ -69,6 +72,14 @@ def parse_args(argv=None):
     for name, (default, _, _) in limits.items():
         p.add_argument("--"+name, type=int, default=default)
     a = p.parse_args(argv)
+    if a.profiles and a.resolutions:
+        p.error("use either positional profiles or --resolutions")
+    if any(profile not in PROFILES for profile in a.profiles):
+        p.error("profiles must be 1080p, 2k or 4k")
+    a.resolutions = a.profiles or a.resolutions or ["1080p"]
+    if a.schedulers is None:
+        a.schedulers = list(SCHEDULERS) if a.profiles else ["adaptive"]
+    del a.profiles
     for name, (_, low, high) in limits.items():
         if not low <= getattr(a, name.replace("-", "_")) <= high:
             p.error(f"--{name} must be in [{low}, {high}]")
@@ -97,10 +108,10 @@ def parse_args(argv=None):
 
 
 def plan(a):
-    # Rotate the scheduler that goes first in each repeat.
-    for i in range(a.iterations):
-        k = i % len(a.schedulers)
-        for profile in a.resolutions:
+    for profile in a.resolutions:
+        # Restart the scheduler rotation for each resolution.
+        for i in range(a.iterations):
+            k = i % len(a.schedulers)
             for mode in a.modes:
                 schedulers = a.schedulers[k:] + a.schedulers[:k] if mode == "agg" else ["adaptive"]
                 for scheduler in schedulers:
