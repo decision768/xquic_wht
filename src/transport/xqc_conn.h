@@ -6,6 +6,7 @@
 #define _XQC_CONN_H_INCLUDED_
 
 #include <openssl/ssl.h>
+#include "src/transport/xqc_mp_video_time.h"
 #include <xquic/xqc_observer.h>
 #include <xquic/xquic.h>
 #include <xquic/xquic_typedef.h>
@@ -204,6 +205,7 @@ typedef struct {
     uint64_t                active_connection_id_limit;
     uint64_t                no_crypto;
     uint64_t                enable_multipath;
+    uint8_t                 accept_mp_time;
     xqc_multipath_version_t multipath_version;
     uint16_t                max_datagram_frame_size;
     uint32_t                conn_options[XQC_CO_MAX_NUM];
@@ -397,6 +399,11 @@ struct xqc_connection_s {
     struct xqc_arrival_s           *arrival;
     uint64_t                        arrival_next_packet_uid;
     xqc_usec_t                      cadamps_wakeup;
+    xqc_mp_clock_t                  mp_clock;
+    uint64_t                        mp_actual, mp_estimated, mp_uncertain, mp_missing;
+    uint64_t                        mp_actual_met;
+    uint64_t                        stream_original, stream_retrans, stream_replica, stream_original_acked;
+    uint64_t                        stream_received, stream_reordered, app_rtt_sum_us, app_rtt_samples;
     xqc_observer_t                 *observer;
 
     const

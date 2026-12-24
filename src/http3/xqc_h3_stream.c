@@ -514,9 +514,23 @@ xqc_h3_stream_send_data_frame(xqc_h3_stream_t *h3s, unsigned char *data, size_t 
 ssize_t
 xqc_h3_stream_send_data(xqc_h3_stream_t *h3s, unsigned char *data, size_t data_size, uint8_t fin)
 {
-    h3s->flags |= XQC_HTTP3_STREAM_NEED_WRITE_NOTIFY;
+    return xqc_h3_stream_send_data_timed(h3s, data, data_size, fin, 0, 0);
+}
 
+ssize_t
+xqc_h3_stream_send_data_timed(xqc_h3_stream_t *h3s, unsigned char *data,
+    size_t data_size, uint8_t fin, uint64_t deadline, unsigned flags)
+{
+    h3s->flags |= XQC_HTTP3_STREAM_NEED_WRITE_NOTIFY;
+    /* Scope to this DATA header and payload. Clear before engine callbacks. */
+    xqc_stream_t *stream = h3s->stream;
+    uint64_t prev = stream->write_deadline_us;
+    unsigned prev_flags = stream->write_timing_flags;
+    stream->write_deadline_us = deadline;
+    stream->write_timing_flags = flags;
     ssize_t write = xqc_h3_stream_send_data_frame(h3s, data, data_size, fin);
+    stream->write_deadline_us = prev;
+    stream->write_timing_flags = prev_flags;
     if (write == -XQC_EAGAIN) {
         return write;
     } else if (write < 0) {

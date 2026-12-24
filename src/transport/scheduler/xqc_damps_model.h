@@ -9,6 +9,7 @@
 #include <math.h>
 
 #define DAMPS_BATCH 6
+#define DAMPS_CANDIDATES (2 * DAMPS_BATCH)
 #define DAMPS_ARMS 4
 #define DAMPS_HISTORY 5
 
@@ -27,6 +28,16 @@ typedef struct {
     damps_arm_t arm[DAMPS_ARMS];
     uint64_t rounds;
 } damps_model_t;
+
+/* Deterministic packet trace, independent of scheduler calls and retries. */
+static inline uint64_t
+damps_random_delay_us(uint64_t uid)
+{
+    uint32_t x = (uint32_t)uid + 0x9e3779b9u;
+    x = (x ^ (x >> 16)) * 0x7feb352du;
+    x = (x ^ (x >> 15)) * 0x846ca68bu;
+    return 20000u + (x ^ (x >> 16)) % 30001u;
+}
 
 static inline void
 damps_observe(damps_arm_t *arm, damps_sample_t sample)

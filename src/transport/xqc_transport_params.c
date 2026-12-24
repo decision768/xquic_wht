@@ -3,6 +3,8 @@
  */
 
 #include "xqc_transport_params.h"
+/* Directional capability: peer may return timed multipath ACKs. */
+#define XQC_TP_ACCEPT_MP_TIME 0x173a0011
 #include "src/common/utils/vint/xqc_variable_len_int.h"
 #include "src/common/xqc_str.h"
 #include "src/transport/xqc_defs.h"
@@ -163,6 +165,7 @@ xqc_transport_params_calc_length(const xqc_transport_params_t *params,
 
     if (params->enable_multipath) {
         if (params->multipath_version == XQC_MULTIPATH_10) {
+            if (params->accept_mp_time) len += xqc_put_varint_len(XQC_TP_ACCEPT_MP_TIME) + 2;
             len += xqc_put_varint_len(XQC_TRANSPORT_PARAM_INIT_MAX_PATH_ID_V10) +
                     xqc_put_varint_len(xqc_put_varint_len(params->init_max_path_id)) +
                     xqc_put_varint_len(params->init_max_path_id);
@@ -417,6 +420,7 @@ xqc_encode_transport_params(const xqc_transport_params_t *params,
 
     if (params->enable_multipath) {
         if (params->multipath_version == XQC_MULTIPATH_10) {
+            if (params->accept_mp_time) p = xqc_put_varint_param(p, XQC_TP_ACCEPT_MP_TIME, 1);
             p = xqc_put_varint_param(p, XQC_TRANSPORT_PARAM_INIT_MAX_PATH_ID_V10, params->init_max_path_id);
 
         }
@@ -1080,6 +1084,11 @@ xqc_decode_one_transport_param(xqc_transport_params_t *params,
      * read param value, note: some parameters are allowed to be zero-length,
      * for example, disable_active_migration. 
      */
+    if (param_type == XQC_TP_ACCEPT_MP_TIME) {
+        if (params->accept_mp_time || param_len != 1 || p[0] != 1)
+            return -XQC_TLS_MALFORMED_TRANSPORT_PARAM;
+        params->accept_mp_time = 1;
+    }
     uint64_t param_index = xqc_trans_param_get_index(param_type);
     if (param_index != XQC_TP_DECODER_UNKNOWN) {
         xqc_int_t ret = xqc_trans_param_decode_func_list[param_index](params, exttype, p, end,
@@ -1130,6 +1139,7 @@ xqc_decode_transport_params(xqc_transport_params_t *params,
     params->retry_source_connection_id_present = 0;
     params->retry_source_connection_id.cid_len = 0;
 
+    params->accept_mp_time = 0;
     params->no_crypto = 0;
     params->max_datagram_frame_size = 0;
 

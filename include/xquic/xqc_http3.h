@@ -930,6 +930,10 @@ xqc_h3_ext_bytestream_stats_t xqc_h3_ext_bytestream_get_stats(
  * @return > 0 for bytes sent，-XQC_EAGAIN try next time, < 0 for error, 0 for bytestream finished
  */
 XQC_EXPORT_PUBLIC_API
+ssize_t xqc_h3_ext_bytestream_send_timed(xqc_h3_ext_bytestream_t *bs,
+    unsigned char *data, size_t size, uint8_t fin, xqc_data_qos_level_t qos,
+    uint64_t deadline_us, unsigned flags);
+XQC_EXPORT_PUBLIC_API
 ssize_t xqc_h3_ext_bytestream_send(xqc_h3_ext_bytestream_t *h3_ext_bs, 
     unsigned char *data, size_t data_size, uint8_t fin, 
     xqc_data_qos_level_t qos_level);

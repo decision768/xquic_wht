@@ -120,6 +120,7 @@ mini_backend_client_apply_config(xqc_mini_cli_args_t *args,
     args->observer_config = config->observer;
     args->quic_cfg.adaptive_warmup_us = config->adaptive_warmup_us;
     args->quic_cfg.damps_deadline_ms = config->damps_deadline_ms;
+    args->quic_cfg.experiment = config->experiment;
     args->quic_cfg.cadamps_budget = config->cadamps.budget;
     memcpy(args->quic_cfg.cadamps_price, config->cadamps.price, sizeof(config->cadamps.price));
     args->stream_api_enabled = config->stream_mode != 0;
@@ -800,6 +801,14 @@ mini_backend_client_get_snapshot(mini_backend_client_t *client,
     snapshot->multipath_state = stats.mp_state;
     snapshot->packets_sent = stats.send_count;
     snapshot->packets_received = stats.recv_count;
+    snapshot->stream_original = stats.stream_original;
+    snapshot->stream_retrans = stats.stream_retrans;
+    snapshot->stream_replica = stats.stream_replica;
+    snapshot->stream_original_acked = stats.stream_original_acked;
+    snapshot->stream_received = stats.stream_received;
+    snapshot->stream_reordered = stats.stream_reordered;
+    snapshot->app_rtt_sum_us = stats.app_rtt_sum_us;
+    snapshot->app_rtt_samples = stats.app_rtt_samples;
     snapshot->packets_lost = stats.lost_count;
     snapshot->spurious_packets_lost = stats.spurious_loss_count;
     snapshot->srtt_us = stats.srtt;
@@ -837,6 +846,8 @@ mini_backend_client_get_snapshot(mini_backend_client_t *client,
             path->tx_valid = xqc_observer_read_path_tx(client->ctx.engine,
                 &client->connection->cid, path->path_id, &path->wire_bytes,
                 &path->retrans_bytes, &path->reinjected_bytes_sent);
+            path->rate = xqc_observer_path_capacity(client->ctx.engine,
+                &client->connection->cid, path->path_id, &path->cwnd, &path->inflight, &path->queued);
         }
 
         for (int slot = 0; slot < MAX_PATH_CNT; slot++) {

@@ -32,6 +32,8 @@ struct mini_stream_send_chunk_s {
     size_t queue_charge;
     size_t wire_length;
     size_t wire_sent;
+    uint64_t deadline_us;
+    unsigned timing_flags;
     int credit_reserved;
     unsigned char wire[];
 };
@@ -319,15 +321,15 @@ mini_stream_wake_callback(evutil_socket_t fd, short events, void *arg)
 }
 
 static int
-mini_stream_send_bytes(mini_stream_lane_t *lane, unsigned char *data,
-    size_t data_len, size_t *sent_offset)
+mini_stream_send_timed(mini_stream_lane_t *lane, unsigned char *data,
+    size_t data_len, size_t *sent_offset, uint64_t deadline_us, unsigned flags)
 {
     if (lane->bs == NULL || *sent_offset >= data_len) {
         return 0;
     }
-    ssize_t sent = xqc_h3_ext_bytestream_send(lane->bs,
+    ssize_t sent = xqc_h3_ext_bytestream_send_timed(lane->bs,
         data + *sent_offset, data_len - *sent_offset, 0,
-        XQC_DATA_QOS_HIGHEST);
+        XQC_DATA_QOS_HIGHEST, deadline_us, flags);
     if (sent == -XQC_EAGAIN) {
         return 0;
     }
@@ -336,6 +338,13 @@ mini_stream_send_bytes(mini_stream_lane_t *lane, unsigned char *data,
     }
     *sent_offset += (size_t)sent;
     return 1;
+}
+
+static int
+mini_stream_send_bytes(mini_stream_lane_t *lane, unsigned char *data,
+    size_t data_len, size_t *sent_offset)
+{
+    return mini_stream_send_timed(lane, data, data_len, sent_offset, 0, 0);
 }
 
 static int
@@ -422,8 +431,8 @@ mini_stream_pump_sender_lane_locked(mini_backend_stream_t *stream,
         if (!stream->peer_credit_received || !chunk->credit_reserved) {
             return 0;
         }
-        ret = mini_stream_send_bytes(lane, chunk->wire, chunk->wire_length,
-            &chunk->wire_sent);
+        ret = mini_stream_send_timed(lane, chunk->wire, chunk->wire_length,
+            &chunk->wire_sent, chunk->deadline_us, chunk->timing_flags);
         if (ret <= 0 || chunk->wire_sent < chunk->wire_length) {
             return ret;
         }
@@ -1220,6 +1229,13 @@ int
 mini_backend_stream_write(mini_backend_stream_t *stream, const void *data,
     size_t data_len, uint32_t timeout_ms, size_t *accepted)
 {
+    return mini_backend_stream_write_timed(stream, data, data_len, timeout_ms, accepted, 0, 0);
+}
+
+int
+mini_backend_stream_write_timed(mini_backend_stream_t *stream, const void *data,
+    size_t data_len, uint32_t timeout_ms, size_t *accepted, uint64_t deadline_us, unsigned flags)
+{
     if (accepted == NULL) {
         return EINVAL;
     }
@@ -1284,6 +1300,8 @@ mini_backend_stream_write(mini_backend_stream_t *stream, const void *data,
             result = ENOMEM;
             break;
         }
+        chunk->deadline_us = deadline_us;
+        chunk->timing_flags = flags;
         mini_stream_lane_t *lane =
             &stream->lanes[stream->next_send_lane];
         stream->next_send_lane =

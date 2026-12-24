@@ -1764,6 +1764,14 @@ mini_backend_server_connection_get_snapshot(
     snapshot->multipath_state = stats.mp_state;
     snapshot->packets_sent = stats.send_count;
     snapshot->packets_received = stats.recv_count;
+    snapshot->stream_original = stats.stream_original;
+    snapshot->stream_retrans = stats.stream_retrans;
+    snapshot->stream_replica = stats.stream_replica;
+    snapshot->stream_original_acked = stats.stream_original_acked;
+    snapshot->stream_received = stats.stream_received;
+    snapshot->stream_reordered = stats.stream_reordered;
+    snapshot->app_rtt_sum_us = stats.app_rtt_sum_us;
+    snapshot->app_rtt_samples = stats.app_rtt_samples;
     snapshot->packets_lost = stats.lost_count;
     snapshot->spurious_packets_lost = stats.spurious_loss_count;
     snapshot->srtt_us = stats.srtt;

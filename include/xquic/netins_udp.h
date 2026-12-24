@@ -150,8 +150,17 @@ typedef enum netins_udp_opt_e {
     NETINS_UDP_OPT_CA_CONFIG = 17,
     /* uint32_t, 1..10000 ms from packet creation. Default 50 ms. */
     NETINS_UDP_OPT_DAMPS_DEADLINE_MS = 18,
-    NETINS_UDP_OPT_CADAMPS_CONFIG = 19
+    NETINS_UDP_OPT_CADAMPS_CONFIG = 19,
+    NETINS_UDP_OPT_DAMPS_EXPERIMENT = 20
 } netins_udp_opt_t;
+
+typedef struct {
+    uint32_t lp_seed;          /* zero selects the legacy integer solver */
+    uint32_t clock_limit_us;   /* zero disables the timestamp capability */
+    uint32_t queue_size;       /* EDF lookahead, zero selects 12 */
+    uint32_t batch_size;       /* zero selects 6 */
+    uint32_t tagged_only;      /* only timed STREAM payloads train the scheduler */
+} netins_udp_damps_experiment_t;
 
 /* Independent observer configuration. Existing API v1 structures are unchanged. */
 typedef struct netins_udp_observer_config_s {
@@ -328,11 +337,7 @@ typedef struct netins_udp_path_statis_s {
     uint64_t reinjected_bytes_received;
     uint64_t effective_bytes_received;
     uint64_t srtt_us;
-    /*
-     * Reserved for a future XQUIC ABI that exposes per-path values.
-     * They are zero in API version 1; use snapshot.bytes_inflight for the
-     * current connection-level inflight value.
-     */
+    /* Active client stream paths. Older libraries may return zero. */
     uint64_t cwnd_bytes;
     uint64_t bytes_inflight;
     uint64_t reserved[4];
@@ -343,7 +348,8 @@ typedef struct netins_udp_path_statis_s {
 enum {
     NETINS_UDP_PATH_TX_VALID = 0,
     NETINS_UDP_PATH_WIRE_BYTES = 1,
-    NETINS_UDP_PATH_RETRANS_BYTES = 2
+    NETINS_UDP_PATH_RETRANS_BYTES = 2,
+    NETINS_UDP_PATH_OPTIMISTIC_BPS = 3 /* bytes/s, max(delivery rate, pacing rate) */
 };
 
 #define NETINS_UDP_PATH_STATIS_INITIALIZER \
@@ -387,14 +393,19 @@ typedef struct netins_udp_snapshot_s {
     uint64_t standby_path_app_bytes;
     netins_udp_path_statis_t paths[NETINS_UDP_MAX_PATHS];
     netins_udp_close_reason_t close_reason;
+    /* reserved[i] is the scheduled byte backlog of paths[i] for stream clients. */
     uint64_t reserved[8];
+    struct {
+        uint64_t stream_original, stream_retrans, stream_replica, stream_original_acked;
+        uint64_t stream_received, stream_reordered, app_rtt_sum_us, app_rtt_samples;
+    } packets;
 } netins_udp_snapshot_t;
 
 #define NETINS_UDP_SNAPSHOT_INITIALIZER \
     { sizeof(netins_udp_snapshot_t), NETINS_UDP_API_VERSION, \
       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, \
       { NETINS_UDP_PATH_STATIS_INITIALIZER }, \
-      NETINS_UDP_CLOSE_REASON_INITIALIZER, {0} }
+      NETINS_UDP_CLOSE_REASON_INITIALIZER, {0}, {0} }
 
 typedef struct netins_udp_stream_s netins_udp_stream_t;
 
@@ -622,6 +633,13 @@ NETINS_UDP_PUBLIC int netins_udp_stream_accept(
     netins_udp_t *accepted_connection,
     const netins_udp_stream_config_t *config,
     netins_udp_stream_t **out_stream);
+/* POST metadata is local only. A nonzero deadline is absolute Unix us
+ * in the Mini engine clock. Random mode samples at packet creation. */
+#define NETINS_UDP_TIMING_EDF    1u
+#define NETINS_UDP_TIMING_RANDOM 2u
+NETINS_UDP_PUBLIC int netins_udp_stream_write_timed(
+    netins_udp_stream_t *stream, const void *data, size_t data_len,
+    uint32_t timeout_ms, size_t *accepted, uint64_t deadline_us, unsigned flags);
 NETINS_UDP_PUBLIC int netins_udp_stream_write(
     netins_udp_stream_t *stream, const void *data, size_t data_len,
     uint32_t timeout_ms, size_t *accepted);

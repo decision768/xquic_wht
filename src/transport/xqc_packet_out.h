@@ -124,6 +124,10 @@ typedef struct xqc_packet_out_s {
     xqc_ping_record_t      *po_pr;
 
     xqc_usec_t              po_damps_deadline;
+    uint8_t                 po_damps_tagged;
+    uint8_t                 po_damps_edf;
+    uint8_t                 po_damps_preserved;
+    uint8_t                 po_damps_batch_left;
     xqc_usec_t              po_sched_cwnd_blk_ts;
     xqc_usec_t              po_send_cwnd_blk_ts;
     xqc_usec_t              po_send_pacing_blk_ts;

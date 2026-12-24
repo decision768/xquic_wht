@@ -61,6 +61,9 @@ static int receive(void *ctx, const unsigned char *p, size_t len, size_t *accept
         s->next = id + 1;
         ++s->frames;
     }
+    /* Includes retries and delayed frames. Never refresh from submit time. */
+    assert(s->run->deadline_us == 1000000000000000ULL + s->run->origin_us
+        + (uint64_t)(s->next - 1) * 1000000 / VIDEO_FPS + 200000);
     assert(s->remaining == len);
     *accepted = len > 4093 ? 4093 : len;
     s->remaining -= (unsigned)*accepted;
@@ -73,7 +76,7 @@ static void exercise(video_source_t *src, unsigned planned, unsigned stall_ms,
                      int expected)
 {
     clock_value = 5000000;
-    video_run_t run = {.planned = planned, .capacity = 2, .timeout_ms = 500,
+    video_run_t run = {.frame_ms = 200, .planned = planned, .capacity = 2, .timeout_ms = 500,
                        .log = NULL};
 #ifdef _WIN32
     run.log = fopen("NUL", "w");
@@ -202,6 +205,33 @@ static int pace_delivery(void *ctx, uint64_t *offset)
     return 0;
 }
 
+static int predict_miss(void *ctx, uint64_t left, size_t bytes)
+{
+    (void)ctx;
+    assert(bytes > VIDEO_HEADER && left <= 200000);
+    return 1;
+}
+
+/* The first miss clears after one hold. The API then takes zero bytes
+ * until after the target, while the ordinary backlog still permits a send. */
+static unsigned prediction_calls, zero_writes;
+
+static int transient_miss(void *ctx, uint64_t left, size_t bytes)
+{
+    link_timing_t *link = ctx;
+    (void)bytes;
+    return link->count && (++prediction_calls == 1 || !left);
+}
+
+static int busy_write(void *ctx, const unsigned char *p, size_t n, size_t *accepted)
+{
+    if (((link_timing_t *)ctx)->count && zero_writes++ < 211) {
+        *accepted = 0;
+        return EAGAIN;
+    }
+    return pace_write(ctx, p, n, accepted);
+}
+
 static void timing_cases(video_source_t *src)
 {
     FILE *log = tmpfile();
@@ -211,6 +241,21 @@ static void timing_cases(video_source_t *src)
     video_run_t r = {.planned=5, .capacity=1, .timeout_ms=500, .log=log};
     assert(!video_send(src, &r, &io));
     assert(r.sent == 2 && r.dropped == 3 && !r.expired);
+    link = (link_timing_t){.partial=1};
+    r = (video_run_t){.planned=31, .capacity=30, .timeout_ms=500, .log=log,
+                      .prediction_ms=200, .too_late=predict_miss};
+    assert(!video_send(src, &r, &io));
+    assert(r.predicted == 29 && r.holds == 29 && r.protected_frames == 2);
+    assert(r.sent == 2 && r.accepted == link.bytes && r.dropped_bytes && !r.expired);
+    link = (link_timing_t){0};
+    io.write = busy_write;
+    r = (video_run_t){.planned=2, .capacity=30, .timeout_ms=500, .log=log,
+                      .prediction_ms=200, .too_late=transient_miss,
+                      .backlog_ms=500, .delivery=pace_delivery};
+    assert(!video_send(src, &r, &io));
+    assert(r.sent == 1 && r.holds == 1 && r.predicted == 1 && !r.expired);
+    assert(zero_writes && zero_writes < 211 && link.count == 1 && r.accepted == link.bytes);
+    io.write = pace_write;
     link = (link_timing_t){.partial=1};
     r = (video_run_t){.planned=8, .capacity=30, .timeout_ms=500, .log=log,
                       .backlog_ms=100, .delivery=pace_delivery};

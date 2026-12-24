@@ -108,14 +108,16 @@ typedef struct {
 } outstanding_t;
 
 static void
-drop_frame(video_source_t *s, video_run_t *r, uint32_t id, int expired)
+drop_frame(video_source_t *s, video_run_t *r, uint32_t id, int reason)
 {
     ++r->dropped;
-    r->expired += expired;
+    r->expired += reason == 1;
+    r->predicted += reason == 2;
+    r->dropped_bytes += s->index[id % VIDEO_FRAMES].length;
     fprintf(r->log, "%u,%u,%" PRIu64 ",%u,%u,%" PRIu64 ",,,,dropped,%s\n",
             id, id / VIDEO_FRAMES, (uint64_t)id * 3000, (unsigned)(id % VIDEO_FPS == 0),
             s->index[id % VIDEO_FRAMES].length, r->origin_us + due(id),
-            expired ? "expired" : "queue_full");
+            reason == 2 ? "predicted" : reason ? "expired" : "queue_full");
 }
 
 static void
@@ -148,6 +150,11 @@ pump(video_source_t *s, video_run_t *r, const video_io_t *io, unsigned char *buf
     fprintf(r->log, "frame_id,loop_id,pts_90k,keyframe,ts_bytes,scheduled_us,"
             "submit_us,submit_unix_us,accepted_us,status,drop_reason\n");
     r->origin_us = io->now();
+    /* Mini uses xqc_now (Unix us), while pacing uses CLOCK_MONOTONIC.
+     * Sample the epoch once, never restart the budget on a short write. */
+    uint32_t held_id = UINT32_MAX;
+    uint64_t epoch = r->frame_ms ? io->wall() : 0;
+    r->deadline_us = 0;
     while (r->generated < r->planned || count) {
         uint64_t now = io->now(), elapsed = now - r->origin_us;
         enqueue_due(s, r, ids, head, &count, elapsed);
@@ -194,7 +201,29 @@ pump(video_source_t *s, video_run_t *r, const video_io_t *io, unsigned char *buf
             }
         }
         video_entry_t entry = s->index[id % VIDEO_FRAMES];
-        if (!length) {
+        /* A hold is allowed once. A zero-byte retry is still an unsent
+         * record and must pass the deadline check again. */
+        uint64_t prediction_end = r->origin_us + due(id) + (uint64_t)r->prediction_ms * 1000;
+        int predictive = !used && r->too_late && id % VIDEO_FPS != 0;
+        int miss = 0;
+        if (!used && r->too_late && held_id != id) {
+            now = io->now();
+            if (now >= prediction_end ||
+                r->too_late(io->ctx, prediction_end - now, VIDEO_HEADER + entry.length)) {
+                held_id = id;
+                if (!predictive) {
+                    ++r->protected_frames;
+                } else if (now < prediction_end) {
+                    ++r->holds;
+                    io->wait_until(now + 1000 < prediction_end ? now + 1000 : prediction_end);
+                    now = io->now();
+                    miss = now >= prediction_end ||
+                        r->too_late(io->ctx, prediction_end - now, VIDEO_HEADER + entry.length);
+                }
+            }
+        }
+        if (predictive && io->now() >= prediction_end) miss = 1;
+        if (!length && !miss) {
             if (fseek(s->ts, (long)entry.offset, SEEK_SET)
                 || fread(buf + VIDEO_HEADER, 1, entry.length, s->ts) != entry.length)
                 return EIO;
@@ -205,6 +234,19 @@ pump(video_source_t *s, video_run_t *r, const video_io_t *io, unsigned char *buf
             if (budget && submit - r->origin_us - due(id) >= budget) continue;
             wall = io->wall();
             header(buf, s, r, id, entry.length, submit, wall);
+            if (r->frame_ms) {
+                r->deadline_us = epoch + due(id) + (uint64_t)r->frame_ms * 1000;
+            }
+        }
+        /* Reading the TS file or waiting for the API can itself consume
+         * the remaining time. Never cut a partially accepted record. */
+        if (miss || (predictive && io->now() >= prediction_end)) {
+            enqueue_due(s, r, ids, head, &count, io->now() - r->origin_us);
+            drop_frame(s, r, id, 2);
+            head = (head + 1) % r->capacity;
+            --count;
+            length = 0;
+            continue;
         }
         size_t accepted = 0;
         int rc = io->write(io->ctx, buf + used, length - used, &accepted);
@@ -244,6 +286,7 @@ int
 video_send(video_source_t *s, video_run_t *r, const video_io_t *io)
 {
     if (!r->capacity || r->capacity > VIDEO_MAX_QUEUE || !r->planned) return EINVAL;
+    if (r->too_late && !r->prediction_ms) return EINVAL;
     if (r->backlog_ms && (!r->delivery || r->backlog_ms > 10000)) return EINVAL;
     unsigned char *buf = malloc(VIDEO_HEADER + s->largest);
     if (!buf) return ENOMEM;

@@ -196,7 +196,8 @@ xqc_process_frames(xqc_connection_t *conn, xqc_packet_in_t *packet_in)
                     frame_type);
             /* respond connection close when recv any packet except conn_close and ack / ack_mp */
             if (frame_type != 0x1c && frame_type != 0x1d
-                && frame_type != XQC_TRANS_FRAME_TYPE_MP_ACK0 
+                && frame_type != XQC_TRANS_FRAME_TYPE_MP_TIME_ACK
+                && frame_type != XQC_TRANS_FRAME_TYPE_MP_ACK0
                 && frame_type != XQC_TRANS_FRAME_TYPE_MP_ACK1)
             {
                 xqc_conn_immediate_close(conn);
@@ -293,6 +294,7 @@ xqc_process_frames(xqc_connection_t *conn, xqc_packet_in_t *packet_in)
         case XQC_TRANS_FRAME_TYPE_ACK_EXT:
             ret = xqc_process_ack_ext_frame(conn, packet_in);
             break;
+        case XQC_TRANS_FRAME_TYPE_MP_TIME_ACK:
         case XQC_TRANS_FRAME_TYPE_MP_ACK0:
         case XQC_TRANS_FRAME_TYPE_MP_ACK1:
             if (conn->conn_settings.multipath_version >= XQC_MULTIPATH_10) {
@@ -781,7 +783,7 @@ xqc_process_ack_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in)
 {
     xqc_int_t ret;
 
-    xqc_ack_info_t ack_info;
+    xqc_ack_info_t ack_info = {0};
     ret = xqc_parse_ack_frame(packet_in, conn, &ack_info);
     if (ret != XQC_OK) {
         xqc_log(conn->log, XQC_LOG_ERROR, "|xqc_parse_ack_frame error|");
@@ -816,7 +818,7 @@ xqc_process_ack_ext_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in)
 {
     xqc_int_t parse_ack_recv_ts_ret;
 
-    xqc_ack_info_t ack_info;
+    xqc_ack_info_t ack_info = {0};
     xqc_ack_timestamp_info_t ack_ts_info;
     ack_ts_info.report_num = 0;
     parse_ack_recv_ts_ret = xqc_parse_ack_ext_frame(packet_in, conn, &ack_info, &ack_ts_info);
@@ -1731,7 +1733,7 @@ xqc_process_ack_mp_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in)
 {
     xqc_int_t ret;
 
-    xqc_ack_info_t ack_info;
+    xqc_ack_info_t ack_info = {0};
     uint64_t path_id = 0;
     ret = xqc_parse_ack_mp_frame(packet_in, conn, &path_id, &ack_info);
     if (ret != XQC_OK) {

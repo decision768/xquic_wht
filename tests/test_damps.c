@@ -1,5 +1,7 @@
 /* cc -std=c11 -I. tests/test_damps.c -lm -o test_damps */
 #include "src/transport/scheduler/xqc_damps_model.h"
+#include "src/transport/scheduler/xqc_cadamps_lp.h"
+#include "src/transport/xqc_mp_video_time.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -70,6 +72,19 @@ test_cadamps(void)
                         unsigned best_cost;
                         unsigned best = cost_optimal(deadlines, DAMPS_BATCH, f, s,
                             (unsigned)p[0], (unsigned)p[1], budget, &best_cost);
+                        damps_path_t fresh[] = {{10, f}, {30, s}};
+                        double x[12], load[] = {0, 0};
+                        assert(!cad_relax(deadlines, 6, fresh, 2, p, budget, x));
+                        for (unsigned i = 0; i < 6; ++i) {
+                            assert(x[2*i] + x[2*i+1] <= 1.000001);
+                            for (unsigned j = 0; j < 2; ++j) {
+                                if (deadlines[i] < fresh[j].delay) assert(!x[2*i+j]);
+                                load[j] += x[2*i+j];
+                            }
+                        }
+                        assert(load[0] <= f + 1e-6 && load[1] <= s + 1e-6);
+                        assert(load[0]*p[0]+load[1]*p[1] <= budget + 1e-6);
+                        assert(load[0]+load[1] >= best - 1e-6 && load[0]+load[1] < best + 1);
                         unsigned used[] = {0, 0};
                         double total = 0;
                         for (unsigned i = 0; i < DAMPS_BATCH; ++i) {
@@ -94,6 +109,39 @@ int
 main(void)
 {
     test_cadamps();
+    double x[2], price[] = {3, 1};
+    damps_path_t paths[] = {{10, 1}, {40, 1}};
+    uint64_t d = 30, draws = 0;
+    assert(!cad_relax(&d, 1, paths, 2, price, 2, x));
+    assert(fabs(x[0] - 2.0/3) < 1e-9 && !x[1]);
+    unsigned hits = 0;
+    uint32_t seed = 42;
+    for (unsigned i = 0; i < 30000; ++i) {
+        int assignment;
+        paths[0].slots = 1;
+        hits += !cad_round(x, 1, paths, 2, &seed, &assignment, &draws);
+        assert(assignment == 0 || assignment == -1);
+    }
+    assert(draws == 30000 && hits > 19600 && hits < 20400);
+    printf("LP fractional rounding: %u/30000\n", hits);
+    xqc_mp_times_t t = {0}, received = {0};
+    uint8_t buf[40];
+    for (unsigned i = 1; i <= 10; ++i) xqc_mp_note(&t, i, 1000000 + i*10);
+    assert(t.count == 8 && !xqc_mp_encode(buf, 15, &t, 10, 25));
+    size_t size = xqc_mp_encode(buf, sizeof(buf), &t, 10, 25);
+    assert(size == 37);
+    for (size_t i = 0; i < size; ++i) assert(!xqc_mp_decode(buf, i, 10, &received));
+    assert(xqc_mp_decode(buf, size, 10, &received) == size);
+    int met;
+    assert(xqc_mp_classify(&received, 7, 999000, 1001000, 1000900, 10, 100, &met) == 1 && met);
+    assert(xqc_mp_classify(&received, 7, 999000, 1001000, 1000000, 10, 100, &met) == 1 && !met);
+    assert(xqc_mp_classify(&received, 7, 999000, 1001000, 1000080, 10, 100, &met) == -1);
+    assert(!xqc_mp_classify(&received, 7, 999000, 1001000, 1000900, 80, 100, &met));
+    assert(!xqc_mp_classify(&received, 7, 1000900, 1001000, 1000900, 10, 100, &met));
+    assert(!xqc_mp_classify(&received, 2, 999000, 1001000, 1000900, 10, 100, &met));
+    buf[16] = buf[13];
+    assert(!xqc_mp_decode(buf, size, 10, &received));
+    puts("MP timestamp codec and uncertainty OK");
     uint64_t values[] = {0, 9, 10, 30}, deadlines[DAMPS_BATCH];
     int plan[DAMPS_BATCH];
     unsigned checked = 0;

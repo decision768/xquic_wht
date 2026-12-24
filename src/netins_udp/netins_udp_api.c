@@ -465,6 +465,21 @@ netins_udp_set_opt(netins_udp_t *handle, int option,
         handle->backend_config.cadamps = cfg;
         break;
     }
+    case NETINS_UDP_OPT_DAMPS_EXPERIMENT: {
+        netins_udp_damps_experiment_t cfg;
+        if (!value || value_len != sizeof(cfg) || handle->role != NETINS_UDP_ROLE_CLIENT)
+            return netins_udp_set_error(handle, EINVAL, "invalid DaMPS client options");
+        memcpy(&cfg, value, sizeof(cfg));
+        if (cfg.clock_limit_us > 1000000)
+            return netins_udp_set_error(handle, EINVAL, "clock uncertainty exceeds 1 s");
+        if (cfg.tagged_only > 1)
+            return netins_udp_set_error(handle, EINVAL, "invalid DaMPS sampling scope");
+        if (cfg.queue_size > 12 || cfg.batch_size > 6
+            || (cfg.queue_size && cfg.queue_size < (cfg.batch_size ? cfg.batch_size : 6)))
+            return netins_udp_set_error(handle, EINVAL, "invalid DaMPS queue/batch sizes");
+        handle->backend_config.experiment = cfg;
+        break;
+    }
     case NETINS_UDP_OPT_DAMPS_DEADLINE_MS: {
         uint32_t ms;
         if (!value || value_len != sizeof(ms)) {
@@ -1386,6 +1401,19 @@ int
 netins_udp_stream_write(netins_udp_stream_t *stream, const void *data,
     size_t data_len, uint32_t timeout_ms, size_t *accepted)
 {
+    return netins_udp_stream_write_timed(stream, data, data_len, timeout_ms, accepted, 0, 0);
+}
+
+int
+netins_udp_stream_write_timed(netins_udp_stream_t *stream, const void *data,
+    size_t data_len, uint32_t timeout_ms, size_t *accepted, uint64_t deadline_us, unsigned flags)
+{
+    if ((flags & ~(NETINS_UDP_TIMING_EDF | NETINS_UDP_TIMING_RANDOM))
+        || (deadline_us && (flags & NETINS_UDP_TIMING_RANDOM))) {
+        if (accepted) *accepted = 0;
+        errno = EINVAL;
+        return -1;
+    }
     if (accepted == NULL) {
         errno = EINVAL;
         return -1;
@@ -1396,8 +1424,8 @@ netins_udp_stream_write(netins_udp_stream_t *stream, const void *data,
         return -1;
     }
     mini_backend_log_scope_enter(&stream->connection->backend_config);
-    int ret = mini_backend_stream_write(stream->backend_stream, data,
-        data_len, timeout_ms, accepted);
+    int ret = mini_backend_stream_write_timed(stream->backend_stream, data,
+        data_len, timeout_ms, accepted, deadline_us, flags);
     mini_backend_log_scope_leave();
     if (ret != 0) {
         return netins_udp_set_error(stream->connection,
@@ -1601,6 +1629,9 @@ netins_udp_copy_path_statis(netins_udp_path_statis_t *destination,
     destination->bytes_sent = source->bytes_sent;
     destination->bytes_received = source->bytes_received;
     destination->reinjected_bytes_sent = source->reinjected_bytes_sent;
+    destination->cwnd_bytes = source->cwnd;
+    destination->bytes_inflight = source->inflight;
+    destination->reserved[NETINS_UDP_PATH_OPTIMISTIC_BPS] = source->rate;
     destination->reserved[NETINS_UDP_PATH_TX_VALID] = source->tx_valid;
     destination->reserved[NETINS_UDP_PATH_WIRE_BYTES] = source->wire_bytes;
     destination->reserved[NETINS_UDP_PATH_RETRANS_BYTES] = source->retrans_bytes;
@@ -1701,7 +1732,7 @@ int
 netins_udp_get_snapshot(netins_udp_t *handle, netins_udp_snapshot_t *out)
 {
     if (!netins_udp_valid(handle) || out == NULL
-        || out->struct_size < sizeof(*out)
+        || out->struct_size < offsetof(netins_udp_snapshot_t, packets)
         || out->api_version != NETINS_UDP_API_VERSION)
     {
         return netins_udp_set_error(handle, EINVAL,
@@ -1716,7 +1747,17 @@ netins_udp_get_snapshot(netins_udp_t *handle, netins_udp_snapshot_t *out)
     }
 
     uint32_t struct_size = out->struct_size;
-    memset(out, 0, sizeof(*out));
+    memset(out, 0, offsetof(netins_udp_snapshot_t, packets));
+    if (struct_size >= sizeof(*out)) {
+        out->packets.stream_original = backend.stream_original;
+        out->packets.stream_retrans = backend.stream_retrans;
+        out->packets.stream_replica = backend.stream_replica;
+        out->packets.stream_original_acked = backend.stream_original_acked;
+        out->packets.stream_received = backend.stream_received;
+        out->packets.stream_reordered = backend.stream_reordered;
+        out->packets.app_rtt_sum_us = backend.app_rtt_sum_us;
+        out->packets.app_rtt_samples = backend.app_rtt_samples;
+    }
     out->struct_size = struct_size;
     out->api_version = NETINS_UDP_API_VERSION;
     out->snapshot_time_us = backend.snapshot_time_us;
@@ -1742,6 +1783,7 @@ netins_udp_get_snapshot(netins_udp_t *handle, netins_udp_snapshot_t *out)
         out->paths[i].struct_size = sizeof(out->paths[i]);
         out->paths[i].api_version = NETINS_UDP_API_VERSION;
         netins_udp_copy_path_statis(&out->paths[i], &backend.paths[i]);
+        out->reserved[i] = backend.paths[i].queued;
     }
     out->close_reason.struct_size = sizeof(out->close_reason);
     out->close_reason.api_version = NETINS_UDP_API_VERSION;

@@ -21,7 +21,7 @@ usage(void)
 {
     fprintf(stderr, "netins_udp_video_server [--bind 0.0.0.0] [--port 18470]"
             " [--output NEW_DIR] [--buffer-ms 500] [--resume-ms 200]"
-            " [--stall-ms 100] [--max-buffer-ms 3000] [--timeout-ms 0]\n");
+            " [--stall-ms 100] [--max-buffer-ms 3000] [--timeout-ms 0]\nDiagnostics: stream-packets-v1\n");
 }
 
 static int
@@ -109,7 +109,12 @@ serve(const options_t *o, video_player_t *p, FILE *endpoint, FILE *stats)
         perror("video final snapshot");
         goto done;
     }
-    fprintf(stats, "{\"records\":%" PRIu64 ",\"buffer_high_water_bytes\":%" PRIu64
+    netins_udp_snapshot_t final = NETINS_UDP_SNAPSHOT_INITIALIZER;
+    int have_packets = !netins_udp_get_snapshot(conn, &final) && final.packets.stream_received;
+    fprintf(stats, "{\"packet_stats_valid\":%d,\"stream_received\":%" PRIu64
+        ",\"stream_reordered\":%" PRIu64 ",", have_packets,
+        final.packets.stream_received, final.packets.stream_reordered);
+    fprintf(stats, "\"records\":%" PRIu64 ",\"buffer_high_water_bytes\":%" PRIu64
         ",\"valid\":%" PRIu64 ",\"blocked_records\":%" PRIu64
         ",\"wait_sum_us\":%" PRIu64 ",\"wait_max_us\":%" PRIu64 "}\n",
         snap.records_delivered, snap.reorder_high_water, snap.reserved[NETINS_UDP_REORDER_VALID],

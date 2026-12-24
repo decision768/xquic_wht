@@ -29,6 +29,12 @@ typedef struct {
     int (*delivery)(void *ctx, uint64_t *ordered_bytes);
     uint64_t payload_bytes, accepted, retries, origin_us;
     FILE *log;
+    uint32_t frame_ms;
+    uint32_t prediction_ms, predicted, holds, protected_frames;
+    uint64_t dropped_bytes;
+    /* Unknown capacity or insufficient samples should return false. */
+    int (*too_late)(void *ctx, uint64_t remaining_us, size_t bytes);
+    uint64_t deadline_us; /* Unix time of planned generation + frame budget */
 } video_run_t;
 
 /* All calls run serially. write returns 0, EAGAIN or a fatal errno;

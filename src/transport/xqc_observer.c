@@ -27,6 +27,24 @@ observer_conn(xqc_engine_t *engine, const xqc_cid_t *cid)
     return engine && cid ? xqc_engine_conns_hash_find(engine, cid, 's') : NULL;
 }
 
+uint64_t
+xqc_observer_path_capacity(xqc_engine_t *engine, const xqc_cid_t *cid,
+    uint64_t id, uint64_t *cwnd, uint64_t *inflight, uint64_t *queued)
+{
+    xqc_connection_t *conn = observer_conn(engine, cid);
+    xqc_path_ctx_t *path = conn ? xqc_conn_find_path_by_path_id(conn, id) : NULL;
+    if (!path || path->path_state != XQC_PATH_STATE_ACTIVE || !path->path_send_ctl) return 0;
+    xqc_send_ctl_t *ctl = path->path_send_ctl;
+    if (!ctl->ctl_cong || !ctl->ctl_cong_callback || !ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd)
+        return 0;
+    *queued = path->path_schedule_bytes;
+    *cwnd = ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(ctl->ctl_cong);
+    *inflight = ctl->ctl_bytes_in_flight;
+    uint64_t bw = xqc_send_ctl_get_est_bw(ctl);
+    uint64_t pace = xqc_send_ctl_get_pacing_rate(ctl);
+    return bw && pace > bw ? pace : bw;
+}
+
 int
 xqc_observer_read_path_tx(xqc_engine_t *engine, const xqc_cid_t *cid,
     uint64_t id, uint64_t *wire, uint64_t *retrans, uint64_t *reinjected)

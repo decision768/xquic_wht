@@ -34,6 +34,7 @@
 #include "src/transport/xqc_fec.h"
 #include "src/transport/xqc_fec_scheme.h"
 #include "src/transport/scheduler/xqc_scheduler_common.h"
+#include "src/transport/scheduler/xqc_scheduler_damps.h"
 #include "src/transport/scheduler/xqc_scheduler_original_minrtt.h"
 #include "src/tls/xqc_tls.h"
 #include <inttypes.h>
@@ -543,6 +544,7 @@ xqc_conn_init_trans_settings(xqc_connection_t *conn)
     ls->active_connection_id_limit = XQC_CONN_ACTIVE_CID_LIMIT;
 
     ls->enable_multipath = conn->conn_settings.enable_multipath;
+    ls->accept_mp_time = ls->enable_multipath && conn->conn_settings.scheduler_params.damps_clock_us;
     
     ls->multipath_version = conn->conn_settings.multipath_version;
     ls->init_max_path_id = conn->conn_settings.init_max_path_id;
@@ -2018,7 +2020,11 @@ xqc_conn_schedule_packets(xqc_connection_t *conn,  xqc_list_head_t *head,
 
     now = xqc_monotonic_timestamp();
     reset_rpr_timer = 0;
-    unsigned arrival_scanned = 0;
+    unsigned arrival_scanned = 0, edf_left = 0;
+    int edf = head == &conn->conn_send_queue->sndq_send_packets
+        && send_type == XQC_SEND_TYPE_NORMAL && packets_are_limited_by_cc
+        && (conn->scheduler_callback->xqc_scheduler_get_path == xqc_damps_scheduler_cb.xqc_scheduler_get_path
+            || conn->scheduler_callback->xqc_scheduler_get_path == xqc_cadamps_scheduler_cb.xqc_scheduler_get_path);
     int arrival_normal = send_type == XQC_SEND_TYPE_NORMAL;
     if (arrival_normal) {
         conn->cadamps_wakeup = 0;
@@ -2026,6 +2032,12 @@ xqc_conn_schedule_packets(xqc_connection_t *conn,  xqc_list_head_t *head,
     pos = arrival_normal ? xqc_arrival_scan_start(conn, head, now) : head->next;
     for (; pos != head; pos = arrival_normal ? xqc_arrival_scan_next(conn, head, pos, next) : next) {
         if (arrival_normal && xqc_arrival_scan_cut(conn, head, pos, arrival_scanned++, now)) { break; }
+        if (edf) {
+            if (!edf_left) {
+                edf_left = xqc_damps_edf_prepare(conn, &pos);
+            }
+            if (edf_left) --edf_left;
+        }
         next = pos->next;
         packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
         if (arrival_normal) {
@@ -3655,6 +3667,14 @@ xqc_conn_get_stats_internal(xqc_connection_t *conn, xqc_conn_stats_t *conn_stats
         conn_stats->alpn[1] = '1';
     }
 
+    conn_stats->stream_original = conn->stream_original;
+    conn_stats->stream_retrans = conn->stream_retrans;
+    conn_stats->stream_replica = conn->stream_replica;
+    conn_stats->stream_original_acked = conn->stream_original_acked;
+    conn_stats->stream_received = conn->stream_received;
+    conn_stats->stream_reordered = conn->stream_reordered;
+    conn_stats->app_rtt_sum_us = conn->app_rtt_sum_us;
+    conn_stats->app_rtt_samples = conn->app_rtt_samples;
     conn_stats->conn_err = (int)conn->conn_err;
     conn_stats->early_data_flag = XQC_0RTT_NONE;
     conn_stats->enable_multipath = conn->enable_multipath;
@@ -4504,6 +4524,11 @@ xqc_conn_record_single(xqc_connection_t *c, xqc_packet_in_t *packet_in)
     }
 
     range_status = xqc_recv_record_add(&pn_ctl->ctl_recv_record[pns], pkt_num);
+    if (range_status == XQC_PKTRANGE_OK && c->remote_settings.accept_mp_time
+        && c->enable_multipath && pns == XQC_PNS_APP_DATA
+        && (packet_in->pi_frame_types & XQC_FRAME_BIT_STREAM)) {
+        xqc_mp_note(&path->mp_times, pkt_num, packet_in->pkt_recv_time);
+    }
     if (range_status == XQC_PKTRANGE_OK) {
         if (XQC_IS_ACK_ELICITING(packet_in->pi_frame_types)) {
             ++send_ctl->ctl_ack_eliciting_pkt[pns];
@@ -4518,6 +4543,10 @@ xqc_conn_record_single(xqc_connection_t *c, xqc_packet_in_t *packet_in)
             out_of_order = 1;
         }
 
+        if (pns == XQC_PNS_APP_DATA && (packet_in->pi_frame_types & XQC_FRAME_BIT_STREAM)) {
+            ++c->stream_received;
+            c->stream_reordered += out_of_order;
+        }
         xqc_maybe_should_ack(c, path, pn_ctl, pns, out_of_order, packet_in->pkt_recv_time);
     }
 
@@ -5487,6 +5516,7 @@ xqc_conn_set_remote_transport_params(xqc_connection_t *conn,
     settings->active_connection_id_limit = params->active_connection_id_limit;
 
     settings->enable_multipath = params->enable_multipath;
+    settings->accept_mp_time = params->accept_mp_time;
     settings->multipath_version = params->multipath_version;
     settings->init_max_path_id = params->init_max_path_id;
     settings->max_datagram_frame_size = params->max_datagram_frame_size;
@@ -5567,6 +5597,7 @@ xqc_conn_get_local_transport_params(xqc_connection_t *conn, xqc_transport_params
     params->active_connection_id_limit = settings->active_connection_id_limit;
     params->no_crypto = settings->no_crypto;
     params->enable_multipath = settings->enable_multipath;
+    params->accept_mp_time = settings->accept_mp_time;
     params->multipath_version = settings->multipath_version;
     params->init_max_path_id = settings->init_max_path_id;
     params->max_datagram_frame_size = settings->max_datagram_frame_size;
@@ -6020,6 +6051,7 @@ xqc_settings_copy_from_transport_params(xqc_trans_settings_t *dest,
     dest->active_connection_id_limit = src->active_connection_id_limit;
 
     dest->enable_multipath = src->enable_multipath;
+    dest->accept_mp_time = src->accept_mp_time;
     dest->init_max_path_id = src->init_max_path_id;
     dest->max_datagram_frame_size = src->max_datagram_frame_size;
     dest->enable_pmtud = src->enable_pmtud;

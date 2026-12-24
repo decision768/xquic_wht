@@ -103,6 +103,8 @@ typedef struct xqc_stream_write_buff_s {
     uint64_t                data_offset;
     uint64_t                next_write_offset;
     unsigned char           fin;
+    uint64_t                deadline_us;
+    unsigned                timing_flags;
 } xqc_stream_write_buff_t;
 
 typedef struct xqc_stream_write_buff_list_s {
@@ -127,6 +129,8 @@ struct xqc_stream_s {
                             all_stream_list;
 
     uint64_t                stream_send_offset;
+    uint64_t                write_deadline_us;
+    unsigned                write_timing_flags;
     uint64_t                stream_max_recv_offset;
     xqc_stream_flag_t       stream_flag;
     xqc_encrypt_level_t     stream_encrypt_level;

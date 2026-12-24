@@ -7,6 +7,7 @@
 
 #include "src/common/utils/ringarray/xqc_ring_array.h"
 #include "src/transport/xqc_packet.h"
+#include "src/transport/xqc_mp_video_time.h"
 
 typedef enum {
     XQC_PKTRANGE_OK,
@@ -38,6 +39,7 @@ typedef struct xqc_ack_info_s {
     xqc_pktno_range_t       ranges[XQC_MAX_ACK_RANGE_CNT];
     xqc_usec_t              ack_delay;
     xqc_packet_number_t     largest_acked;
+    xqc_mp_times_t          times;
 } xqc_ack_info_t;
 
 typedef struct xqc_ack_sent_entry_s {

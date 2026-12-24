@@ -121,7 +121,29 @@ def paths(client, first_time, final_time, prices):
                 estimated_cost=add("estimated_cost"), stream_packet_bytes=add("stream_packet_bytes"))
 
 
-def analyze(client, server, limit_us=5000, prices=None):
+def packet_metrics(info, reorder):
+    # The sender snapshot may precede the last ACK. Never infer delivery from
+    # a loss counter: late ACKs and retransmissions are separate events.
+    result = {}
+    if "stream_original" in info:
+        original, retrans, replica, acked, rtt, samples = (
+            info[k] for k in ("stream_original", "stream_retrans", "stream_replica",
+                              "stream_original_acked", "app_rtt_sum_us", "app_rtt_samples"))
+        require(original > 0 and 0 <= acked <= original and min(retrans, replica, rtt, samples) >= 0
+                and bool(rtt) == bool(samples), "invalid sender packet counters")
+        result.update(original_packets=original, retransmitted_packets=retrans,
+                      reinjected_packets=replica, acked_original_packets=acked,
+                      packet_delivery_ratio=acked/original, rtt_samples=samples,
+                      mean_rtt_us=rtt/samples if samples else None)
+    if reorder.get("packet_stats_valid"):
+        received, reordered = reorder["stream_received"], reorder["stream_reordered"]
+        require(received > 0 and 0 <= reordered <= received, "invalid receiver packet counters")
+        result.update(received_packets=received, reordered_packets=reordered,
+                      reordered_packet_ratio=reordered/received)
+    return result
+
+
+def analyze(client, server, limit_us=5000, prices=None, target_ms=None):
     info = read_json(client / "client_result.json")
     play = read_json(server / "result.json")
     reorder = read_json(server / "reorder.json")
@@ -129,6 +151,9 @@ def analyze(client, server, limit_us=5000, prices=None):
     received = frames(server / "frame_receive.csv")
     played = frames(server / "frame_play.csv")
     n = info["planned"]
+    if target_ms is None:
+        target_ms = info.get("frame_deadline_ms") or info.get("prediction_ms") or 200
+    require(1 <= target_ms <= 10000, "invalid evaluation deadline")
     require(0 < n <= 86400*30 and n == play["planned"] and play["fps"] == 30
             and play["height"] == {"1080p":1080, "2k":1440, "4k":2160}[info["resolution"]],
             "different session profiles")
@@ -158,9 +183,13 @@ def analyze(client, server, limit_us=5000, prices=None):
                 len(keys - shown) == play["missing_keyframes"], "keyframe accounting mismatch")
         count = play["keyframe_recoveries"]
         play["mean_keyframe_recovery_us"] = play["keyframe_recovery_total_us"]/count if count else None
+    if "dropped_bytes" in info:
+        require(info["dropped_bytes"] == sum(int(r["ts_bytes"]) for r in source.values()
+                                             if r["status"] == "dropped"), "drop byte mismatch")
     if "expired" in info:
-        require(info["expired"] == sum(r.get("drop_reason") == "expired" for r in source.values())
-                and all((r["status"] == "dropped") == (r.get("drop_reason") in ("expired", "queue_full"))
+        require(info.get("predicted", 0) == sum(r.get("drop_reason") == "predicted" for r in source.values())
+                and info["expired"] == sum(r.get("drop_reason") == "expired" for r in source.values())
+                and all((r["status"] == "dropped") == (r.get("drop_reason") in ("expired", "queue_full", "predicted"))
                         for r in source.values()), "drop reason mismatch")
     require(sum(int(r["ts_bytes"]) for r in received.values()) == info["ts_bytes"] == play["ts_bytes"]
             and info["stream_bytes"] == play["stream_bytes"] == info["ts_bytes"]+56*len(received),
@@ -207,11 +236,29 @@ def analyze(client, server, limit_us=5000, prices=None):
         delays = [r["delivery_us"] for r in records]
         error = clock["combined_error_us"]
         deadlines = {}
-        for ms in DEADLINES:
+        for ms in sorted(set(DEADLINES) | {target_ms}):
             def ratio(bound):
                 return sum(d <= bound for d in delays) / n
             deadlines[str(ms)] = dict(ratio=ratio(ms*1000), lower=ratio(ms*1000-error),
                                       upper=ratio(ms*1000+error))
+    for record in records:
+        record["on_time"] = int(record["delivery_us"] <= target_ms*1000) if clock["valid"] else None
+    on_time = sum(r["on_time"] for r in records) if clock["valid"] else None
+    timely_bytes = sum(int(source[r["frame_id"]]["ts_bytes"]) for r in records if r["on_time"])
+    delivery = latency["delivery_us"] or {}
+    video = dict(evaluation_ms=target_ms, generated_frames=n, submitted_frames=len(accepted),
+                 received_frames=len(received), on_time_frames=on_time,
+                 late_frames=len(received)-on_time if clock["valid"] else None,
+                 predicted_drop_frames=info.get("predicted", 0), expired_drop_frames=info.get("expired"),
+                 queue_full_frames=info["dropped"]-info["expired"]-info.get("predicted", 0)
+                 if "expired" in info else None,
+                 decodable_frames=play.get("decodable_frames"),
+                 on_time_frame_ratio=on_time/n if clock["valid"] else None,
+                 on_time_goodput_mbps=timely_bytes*8*30/n/1e6 if clock["valid"] else None,
+                 playback_fps=play.get("effective_fps"), stall_count=play.get("stalls"),
+                 stall_ratio=play.get("stall_ratio"), frame_delay_p95_us=delivery.get("p95"),
+                 frame_delay_p99_us=delivery.get("p99"))
+    packets = packet_metrics(info, reorder)
     arrival_times = [p[0] for p in pairs["server"]]
     require(arrival_times == sorted(arrival_times), "receive time reversed")
     variation = [abs((b-a) - (int(source[j]["scheduled_us"])-int(source[i]["scheduled_us"])))
@@ -231,7 +278,7 @@ def analyze(client, server, limit_us=5000, prices=None):
         reorder["mean_blocked_wait_us"] = reorder["wait_sum_us"]/count if count else None
     else:
         reorder = None
-    return dict(client=info, playback=play, resources=resources, clock=clock, latency=latency,
+    return dict(video=video, packets=packets, client=info, playback=play, resources=resources, clock=clock, latency=latency,
                 delivery_deadlines_ms=deadlines, network=network, reorder=reorder), records
 
 
@@ -246,8 +293,8 @@ def parse_prices(items):
     return prices
 
 
-def write_metrics(client, server, output, clock_limit_us, prices):
-    summary, records = analyze(client, server, clock_limit_us, prices)
+def write_metrics(client, server, output, clock_limit_us, prices, target_ms=None):
+    summary, records = analyze(client, server, clock_limit_us, prices, target_ms)
     summary["prices_per_mib"] = prices
     output.mkdir(parents=True, exist_ok=False)
     with (output / "frame_metrics.csv").open("w", newline="", encoding="utf8") as f:
@@ -265,12 +312,13 @@ def main():
     parser.add_argument("--server", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="new directory")
     parser.add_argument("--clock-limit-us", type=int, default=5000)
+    parser.add_argument("--evaluation-ms", type=int, help="frame target, independent of packet deadlines")
     parser.add_argument("--price", action="append", default=[], metavar="IFACE=COST_PER_MIB")
     args = parser.parse_args()
     try:
         require(args.clock_limit_us > 0, "clock limit must be positive")
         prices = parse_prices(args.price)
-        summary, count = write_metrics(args.client, args.server, args.output, args.clock_limit_us, prices)
+        summary, count = write_metrics(args.client, args.server, args.output, args.clock_limit_us, prices, args.evaluation_ms)
         print(json.dumps({"clock": summary["clock"], "paths_complete": summary["network"]["complete"],
                           "frames": count, "output": str(args.output)}))
     except (OSError, ValueError, KeyError, TypeError, csv.Error) as e:

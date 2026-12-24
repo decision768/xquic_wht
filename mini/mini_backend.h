@@ -61,6 +61,7 @@ typedef struct mini_backend_path_snapshot_s {
     uint64_t effective_bytes_received;
     uint64_t srtt_us;
     uint64_t tx_valid, wire_bytes, retrans_bytes;
+    uint64_t rate, cwnd, inflight, queued;
 } mini_backend_path_snapshot_t;
 
 typedef struct mini_backend_snapshot_s {
@@ -79,6 +80,8 @@ typedef struct mini_backend_snapshot_s {
     uint64_t bytes_inflight;
     uint64_t total_app_bytes;
     uint64_t standby_path_app_bytes;
+    uint64_t stream_original, stream_retrans, stream_replica, stream_original_acked;
+    uint64_t stream_received, stream_reordered, app_rtt_sum_us, app_rtt_samples;
     mini_backend_path_snapshot_t paths[MINI_BACKEND_MAX_PATHS];
 } mini_backend_snapshot_t;
 
@@ -122,6 +125,7 @@ typedef struct mini_backend_config_s {
     xqc_arrival_config_t arrival_config;
     uint64_t adaptive_warmup_us;
     uint32_t damps_deadline_ms;
+    netins_udp_damps_experiment_t experiment;
     netins_udp_cadamps_config_t cadamps;
     xqc_ca_config_t ca_config;
 } mini_backend_config_t;
@@ -264,6 +268,9 @@ void mini_backend_server_on_listener_error(void *backend, int error_code);
 void mini_backend_server_on_stream_connection_closed(void *backend,
     mini_backend_server_connection_t *connection, int error_code);
 
+int mini_backend_stream_write_timed(mini_backend_stream_t *stream,
+    const void *data, size_t data_len, uint32_t timeout_ms,
+    size_t *accepted, uint64_t deadline_us, unsigned flags);
 int mini_backend_stream_write(mini_backend_stream_t *stream,
     const void *data, size_t data_len, uint32_t timeout_ms,
     size_t *accepted);

@@ -35,6 +35,8 @@ typedef struct xqc_h3_ext_bytestream_s {
 
     /* var_buf */
     xqc_var_buf_t                     *msg_buf;
+    uint64_t                           msg_deadline_us;
+    unsigned                           msg_timing_flags;
 
     /* statistic */
     size_t                             bytes_rcvd;
@@ -427,7 +429,15 @@ xqc_h3_ext_bytestream_send(xqc_h3_ext_bytestream_t *h3_ext_bs,
 	unsigned char *data, size_t data_size, uint8_t fin, 
     xqc_data_qos_level_t qos_level)
 {
-    /* data_size is allowed if it's fin only */
+    return xqc_h3_ext_bytestream_send_timed(h3_ext_bs, data, data_size, fin, qos_level, 0, 0);
+}
+
+ssize_t
+xqc_h3_ext_bytestream_send_timed(xqc_h3_ext_bytestream_t *h3_ext_bs,
+    unsigned char *data, size_t data_size, uint8_t fin, xqc_data_qos_level_t qos_level,
+    uint64_t deadline_us, unsigned flags)
+{
+    (void)qos_level;
     if (data_size > 0 && data == NULL) {
         return -XQC_H3_EPARAM;
     }
@@ -446,7 +456,7 @@ xqc_h3_ext_bytestream_send(xqc_h3_ext_bytestream_t *h3_ext_bs,
         return -XQC_EAGAIN;
     }
 
-    ssize_t sent = xqc_h3_stream_send_data(h3_ext_bs->h3_stream, data, data_size, fin);
+    ssize_t sent = xqc_h3_stream_send_data_timed(h3_ext_bs->h3_stream, data, data_size, fin, deadline_us, flags);
 
     if (sent < 0 && sent != -XQC_EAGAIN) {
         xqc_log(h3_ext_bs->h3_stream->log, XQC_LOG_ERROR,
@@ -491,6 +501,8 @@ xqc_h3_ext_bytestream_send(xqc_h3_ext_bytestream_t *h3_ext_bs,
 
         xqc_var_buf_save_data(h3_ext_bs->msg_buf, data + sent, data_size - sent);
         h3_ext_bs->msg_buf->fin_flag = fin;
+        h3_ext_bs->msg_deadline_us = deadline_us;
+        h3_ext_bs->msg_timing_flags = flags;
 
         return data_size;
     }
@@ -572,10 +584,10 @@ xqc_h3_ext_bytestream_notify_write(xqc_h3_ext_bytestream_t *bs)
 
     /* send msg buf first */
     if (bs->msg_buf) {
-        ssize_t sent = xqc_h3_stream_send_data(bs->h3_stream, 
+        ssize_t sent = xqc_h3_stream_send_data_timed(bs->h3_stream,
                                                bs->msg_buf->data + bs->msg_buf->consumed_len, 
                                                bs->msg_buf->data_len - bs->msg_buf->consumed_len, 
-                                               bs->msg_buf->fin_flag);
+                                               bs->msg_buf->fin_flag, bs->msg_deadline_us, bs->msg_timing_flags);
         if (XQC_UNLIKELY(sent == -XQC_EAGAIN)) {
             return XQC_OK;
 

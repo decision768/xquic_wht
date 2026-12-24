@@ -178,6 +178,8 @@ xqc_int_t xqc_h3_stream_send_uni_stream_hdr(xqc_h3_stream_t *h3s);
 
 ssize_t xqc_h3_stream_send_headers(xqc_h3_stream_t *h3s, xqc_http_headers_t *headers, uint8_t fin);
 
+ssize_t xqc_h3_stream_send_data_timed(xqc_h3_stream_t *h3s, unsigned char *data,
+    size_t data_size, uint8_t fin, uint64_t deadline, unsigned flags);
 ssize_t xqc_h3_stream_send_data(xqc_h3_stream_t *h3s, unsigned char *data, size_t data_size,
    uint8_t fin);
 

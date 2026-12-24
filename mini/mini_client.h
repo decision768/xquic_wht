@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <memory.h>
 #include <stdint.h>
+#include <xquic/netins_udp.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -135,6 +136,7 @@ typedef struct xqc_mini_cli_quic_config_s {
     uint32_t    mp_diag_interval_ms;
     uint64_t    adaptive_warmup_us;
     uint32_t    damps_deadline_ms;
+    netins_udp_damps_experiment_t experiment;
     double      cadamps_price[2], cadamps_budget;
 
     /* congestion control */

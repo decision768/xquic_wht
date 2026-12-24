@@ -157,6 +157,7 @@ struct xqc_path_ctx_s {
      * conn_setting.extended_ack_features & XQC_ACK_EXT_FEATURE_BIT_RECV_TS == 0
      */
     xqc_recv_timestamps_info_t *recv_ts_info;
+    xqc_mp_times_t             mp_times;
 };
 
 /* 埋点路径信息 */

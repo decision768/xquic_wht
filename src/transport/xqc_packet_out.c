@@ -17,7 +17,7 @@
 #include "src/transport/xqc_multipath.h"
 #include "src/transport/xqc_datagram.h"
 #include "src/transport/xqc_reinjection.h"
-#include "src/transport/xqc_packet_out.h"
+#include "src/transport/scheduler/xqc_scheduler_damps.h"
 #include "src/transport/xqc_cid.h"
 
 
@@ -1253,6 +1253,11 @@ xqc_write_stream_frame_to_packet(xqc_connection_t *conn,
     if (n_written < 0) {
         xqc_maybe_recycle_packet_out(packet_out, conn);
         return n_written;
+    }
+    if (*send_data_written && packet_out->po_damps_deadline
+        && (stream->write_deadline_us || stream->write_timing_flags)) {
+        xqc_damps_tag(packet_out, stream->write_deadline_us, stream->write_timing_flags,
+                      conn->conn_settings.scheduler_params.damps_deadline_ms);
     }
     xqc_arrival_frame_written(stream, packet_out, *send_data_written);
     stream->stream_send_offset += *send_data_written;

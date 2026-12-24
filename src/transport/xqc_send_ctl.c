@@ -981,6 +981,15 @@ xqc_send_ctl_on_packet_sent(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc_
     }
 
     send_ctl->ctl_bytes_send += packet_out->po_enc_size;
+    if (pns == XQC_PNS_APP_DATA && (packet_out->po_frame_types & XQC_FRAME_BIT_STREAM)) {
+        if (packet_out->po_flag & XQC_POF_REINJECTED_REPLICA) {
+            ++send_ctl->ctl_conn->stream_replica;
+        } else if (packet_out->po_origin) {
+            ++send_ctl->ctl_conn->stream_retrans;
+        } else {
+            ++send_ctl->ctl_conn->stream_original;
+        }
+    }
     xqc_observer_on_packet_sent(send_ctl, packet_out);
     xqc_ca_state_t *ca = xqc_ca_state(send_ctl->ctl_conn);
     if (ca && send_ctl->ctl_path) {
@@ -1294,9 +1303,38 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
                 xqc_datagram_notify_ack(conn, packet_out);
             }
 
-            /* Only a same-path ACK provides a usable reverse-delay estimate.
-             * Attribute newly acknowledged originals to the arm used at send. */
-            if (packet_out->po_damps_arm && ack_on_same_path
+            /* Count the first direct confirmation of the original, never a
+             * retransmission ACK or a later duplicate range. */
+            if (pns == XQC_PNS_APP_DATA && (packet_out->po_frame_types & XQC_FRAME_BIT_STREAM)
+                && !packet_out->po_origin && !packet_out->po_acked
+                && !(packet_out->po_flag & XQC_POF_REINJECTED_REPLICA)) {
+                ++conn->stream_original_acked;
+            }
+            /* ACK_MP dispatch has already selected the acknowledged path.
+             * Time feedback is usable even if the ACK travelled elsewhere. */
+            int actual = 0, met = 0;
+            uint32_t limit = conn->conn_settings.scheduler_params.damps_clock_us;
+            if (limit && !packet_out->po_acked && packet_out->po_damps_arm && packet_out->po_damps_arm <= DAMPS_ARMS) {
+                if (ack_info->times.count && ack_info->path_id == send_ctl->ctl_path->path_id) {
+                    actual = xqc_mp_classify(&ack_info->times, packet_out->po_pkt.pkt_num,
+                        packet_out->po_sent_time, ack_recv_time, packet_out->po_damps_deadline,
+                        xqc_mp_clock_error(&conn->mp_clock, ack_recv_time), limit, &met);
+                }
+                if (actual > 0) {
+                    damps_sample_t *sample = &damps_ack.arm[packet_out->po_damps_arm - 1];
+                    ++sample->total;
+                    sample->met += met;
+                    ++conn->mp_actual;
+                    conn->mp_actual_met += met;
+                    damps_feedback = 1;
+                } else if (actual < 0) {
+                    ++conn->mp_uncertain;
+                } else {
+                    ++conn->mp_missing;
+                }
+            }
+            /* Never turn a boundary-ambiguous observation into a training label. */
+            if (!actual && !packet_out->po_acked && packet_out->po_damps_arm && ack_on_same_path
                 && packet_out->po_damps_arm <= DAMPS_ARMS
                 && send_ctl->ctl_minrtt < XQC_MAX_UINT32_VALUE
                 && ack_recv_time >= packet_out->po_sent_time)
@@ -1312,6 +1350,7 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
                 damps_sample_t *sample = &damps_ack.arm[packet_out->po_damps_arm - 1];
                 ++sample->total;
                 sample->met += arrival <= packet_out->po_damps_deadline;
+                if (limit) ++conn->mp_estimated;
                 damps_feedback = 1;
             }
 
@@ -1355,6 +1394,10 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
             /* 更新 ctl_latest_rtt */
             send_ctl->ctl_latest_rtt = ack_recv_time - send_ctl->ctl_largest_acked_sent_time[pns];
             /* 更新rtt */
+            if (pns == XQC_PNS_APP_DATA && send_ctl->ctl_latest_rtt > 0) {
+                conn->app_rtt_sum_us += send_ctl->ctl_latest_rtt;
+                ++conn->app_rtt_samples;
+            }
             xqc_send_ctl_update_rtt(send_ctl, &send_ctl->ctl_latest_rtt, ack_info->ack_delay);
 
         } else {

@@ -2376,6 +2376,22 @@ xqc_gen_ack_mp_frame(xqc_connection_t *conn, uint64_t path_id,
     }
     xqc_vint_write(p_range_count, range_count, 0, 1);
 
+    /* A private 4-byte type keeps the original path, ranges and ACK delay.
+     * Only advertise reception capability on the requesting endpoint. */
+    if (conn->remote_settings.accept_mp_time && conn->enable_multipath
+        && packet_out->po_pkt.pkt_pns == XQC_PNS_APP_DATA) {
+        xqc_path_ctx_t *path = xqc_conn_find_path_by_path_id(conn, path_id);
+        if (path && path->mp_times.count && end - dst_buf >= 16) {
+            size_t added = xqc_mp_encode(dst_buf, (size_t)(end - dst_buf),
+                &path->mp_times, largest_recv, xqc_mp_clock_error(&conn->mp_clock, now));
+            if (added) {
+                xqc_vint_write(packet_out->po_buf + packet_out->po_used_size,
+                    XQC_TRANS_FRAME_TYPE_MP_TIME_ACK, 2, 4);
+                dst_buf += added;
+                path->mp_times.count = 0;
+            }
+        }
+    }
     packet_out->po_frame_types |= XQC_FRAME_BIT_ACK_MP;
     return dst_buf - begin;
 }
@@ -2471,6 +2487,14 @@ xqc_parse_ack_mp_frame(xqc_packet_in_t *packet_in, xqc_connection_t *conn,
     }
 
     ack_info->n_ranges = n_ranges;
+    ack_info->times.count = 0;
+    if (frame_type == XQC_TRANS_FRAME_TYPE_MP_TIME_ACK) {
+        if (!conn->local_settings.accept_mp_time || !conn->enable_multipath
+            || ack_info->pns != XQC_PNS_APP_DATA) return -XQC_EILLEGAL_FRAME;
+        size_t len = xqc_mp_decode(p, (size_t)(end - p), largest_acked, &ack_info->times);
+        if (!len) return -XQC_EILLEGAL_FRAME;
+        p += len;
+    }
     packet_in->pos = p;
     packet_in->pi_frame_types |= XQC_FRAME_BIT_ACK_MP;
 

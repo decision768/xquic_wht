@@ -898,6 +898,10 @@ typedef struct xqc_scheduler_params_u {
     uint32_t    damps_deadline_ms;  /* 0 selects 50 ms for DaMPS. */
     /* 0: legacy threshold-based warmup; >0: fixed duration from WARMUP entry. */
     uint64_t    adaptive_warmup_us;
+    uint32_t    cadamps_seed;
+    uint32_t    damps_clock_us;
+    uint32_t    damps_queue_size, damps_batch_size;
+    uint32_t    damps_tagged_only;
 } xqc_scheduler_params_t;
 
 /**
@@ -1607,6 +1611,9 @@ typedef struct xqc_conn_stats_s {
 
     uint32_t            fec_recover_pkt_cnt;
     xqc_usec_t          avg_close_time;
+    /* Per connection, application packet space, STREAM-bearing packets only. */
+    uint64_t stream_original, stream_retrans, stream_replica, stream_original_acked;
+    uint64_t stream_received, stream_reordered, app_rtt_sum_us, app_rtt_samples;
 } xqc_conn_stats_t;
 
 typedef struct xqc_conn_qos_stats_s {

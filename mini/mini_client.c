@@ -868,6 +868,7 @@ xqc_mini_cli_init_args(xqc_mini_cli_args_t *args)
     args->quic_cfg.mp_diag_interval_ms = 250;
     args->quic_cfg.adaptive_warmup_us = 0;
     args->quic_cfg.damps_deadline_ms = 0;
+    memset(&args->quic_cfg.experiment, 0, sizeof(args->quic_cfg.experiment));
     args->quic_cfg.cc = CC_TYPE_BBR;
 
     /* init environmen args */
@@ -1087,6 +1088,11 @@ xqc_mini_cli_init_conn_settings(xqc_conn_settings_t *settings, xqc_mini_cli_args
         args->quic_cfg.mp_diag_interval_ms;
     settings->scheduler_params.adaptive_warmup_us = args->quic_cfg.adaptive_warmup_us;
     settings->scheduler_params.damps_deadline_ms = args->quic_cfg.damps_deadline_ms;
+    settings->scheduler_params.cadamps_seed = args->quic_cfg.experiment.lp_seed;
+    settings->scheduler_params.damps_clock_us = args->quic_cfg.experiment.clock_limit_us;
+    settings->scheduler_params.damps_queue_size = args->quic_cfg.experiment.queue_size;
+    settings->scheduler_params.damps_batch_size = args->quic_cfg.experiment.batch_size;
+    settings->scheduler_params.damps_tagged_only = args->quic_cfg.experiment.tagged_only;
     settings->reinj_ctl_callback = xqc_deadline_reinj_ctl_cb;
     settings->adaptive_ack_frequency = 1;
     // settings->ack_frequency = 1;      

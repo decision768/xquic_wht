@@ -159,6 +159,7 @@ typedef struct {
      * NOTICE: enable_multipath MIGHT be modified or removed as it is not an official parameter
      */
     uint64_t                enable_multipath;
+    uint8_t                 accept_mp_time;
     xqc_multipath_version_t multipath_version;
 
     uint64_t                init_max_path_id;

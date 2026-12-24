@@ -1660,6 +1660,8 @@ xqc_stream_buff_data(xqc_stream_t *stream, unsigned char *send_data, size_t send
     write_buff->data_offset += buff_list->total_len;
     write_buff->next_write_offset = 0;
     write_buff->fin = fin;
+    write_buff->deadline_us = stream->write_deadline_us;
+    write_buff->timing_flags = stream->write_timing_flags;
 
     buff_list->total_len += send_data_size;
     xqc_list_add_tail(&write_buff->sw_list, &buff_list->write_buff_list);
@@ -1692,12 +1694,17 @@ xqc_stream_write_buffed_data_to_packets(xqc_stream_t *stream)
         uint8_t fin_only = fin && send_data_size == 0;
 
         while (offset < send_data_size || fin_only) {
-
+            uint64_t saved = stream->write_deadline_us;
+            unsigned flags = stream->write_timing_flags;
+            stream->write_deadline_us = write_buff->deadline_us;
+            stream->write_timing_flags = write_buff->timing_flags;
             ret = xqc_write_stream_frame_to_packet(conn, stream, pkt_type,
                                                     fin,
                                                     send_data + offset,
                                                     send_data_size - offset,
                                                     &send_data_written);
+            stream->write_deadline_us = saved;
+            stream->write_timing_flags = flags;
             if (ret) {
                 xqc_log(conn->log, XQC_LOG_ERROR, "|xqc_write_stream_frame_to_packet error|");
                 return ret;

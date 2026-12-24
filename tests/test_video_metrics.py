@@ -92,6 +92,34 @@ finish,{base+1000000},11000000,1,0,500,0,40000,81""")
         with self.assertRaisesRegex(ValueError, "decode mismatch"):
             self.analyze()
 
+    def test_custom_target_and_packet_snapshot(self):
+        info = self.client / "client_result.json"
+        write(info, json.dumps(dict(metrics.read_json(info), frame_deadline_ms=150,
+              stream_original=10, stream_original_acked=8, stream_retrans=2, stream_replica=1,
+              app_rtt_sum_us=60000, app_rtt_samples=3)))
+        path = self.server / "reorder.json"
+        write(path, json.dumps(dict(metrics.read_json(path), packet_stats_valid=1,
+                                    stream_received=11, stream_reordered=2)))
+        m, records = self.analyze()
+        v, packets = m["video"], m["packets"]
+        self.assertEqual([r["on_time"] for r in records], [1, 0])
+        self.assertEqual((v["generated_frames"], v["submitted_frames"], v["received_frames"],
+                          v["on_time_frames"], v["late_frames"]), (3, 2, 2, 1, 1))
+        self.assertEqual(v["on_time_frame_ratio"], 1/3)
+        self.assertAlmostEqual(v["on_time_goodput_mbps"], 188*8*10/1e6)
+        self.assertEqual(m["delivery_deadlines_ms"]["150"]["ratio"], 1/3)
+        self.assertEqual(packets["packet_delivery_ratio"], .8)
+        self.assertEqual(packets["mean_rtt_us"], 20000)
+        self.assertEqual(packets["reordered_packet_ratio"], 2/11)
+        write(path, json.dumps(dict(metrics.read_json(path), stream_reordered=12)))
+        with self.assertRaisesRegex(ValueError, "receiver packet"):
+            self.analyze()
+        write(path, json.dumps(dict(metrics.read_json(path), packet_stats_valid=0)))
+        self.assertNotIn("reordered_packets", self.analyze()[0]["packets"])
+        write(info, json.dumps(dict(metrics.read_json(info), stream_original_acked=11)))
+        with self.assertRaisesRegex(ValueError, "sender packet"):
+            self.analyze()
+
     def test_bad_clock(self):
         for name, before, after in [
                 ("endpoint.csv", ",1,0,500,", ",0,5,500,"),
@@ -104,6 +132,9 @@ finish,{base+1000000},11000000,1,0,500,0,40000,81""")
             m, r = self.analyze()
             self.assertFalse(m["clock"]["valid"])
             self.assertIsNone(m["delivery_deadlines_ms"])
+            self.assertIsNone(m["video"]["on_time_frames"])
+            self.assertIsNone(m["video"]["on_time_goodput_mbps"])
+            self.assertIsNone(r[0]["on_time"])
             self.assertIsNone(r[0]["delivery_us"])
             self.assertEqual(m["latency"]["source_queue_us"]["mean"], 1500)
             write(path, original)
